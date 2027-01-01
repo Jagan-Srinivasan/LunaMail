@@ -1219,7 +1219,15 @@ impl LunaApp {
     // ------------------------------------------------------------------
 
     fn ui_login(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+        // Anchor the card to the centre of the window. A justified layout
+        // stretches the frame to the full available area and leaves the card
+        // content off-centre.
+        let ctx = ui.ctx().clone();
+        egui::Area::new(egui::Id::unique("lunamail_login_card"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .movable(false)
+            .show(&ctx, |ui| {
             let frame = theme::card_frame(p, self.settings.glass).inner_margin(Margin::same(40));
             frame.show(ui, |ui| {
                 ui.set_width(360.0);
