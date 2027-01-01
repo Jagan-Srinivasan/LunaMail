@@ -163,6 +163,9 @@ pub struct Draft {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    /// Optional HTML body generated from the rich-text compose editor.
+    #[serde(default)]
+    pub body_html: Option<String>,
     pub in_reply_to: String,
     pub references: String,
     pub attachments: Vec<String>,

@@ -324,6 +324,13 @@ pub fn spawn(actions: UnboundedSender<TrayAction>) -> Option<TrayHandle> {
         builder = builder.with_icon(icon);
     }
     let tray = builder.build().ok()?;
+    // tray-icon menu items and the tray icon are !Send on Windows, so only
+    // clone their Send menu ids and the action sender for the helper thread.
+    let open_id = open_item.id().clone();
+    let check_id = check_item.id().clone();
+    let pause_id = pause_item.id().clone();
+    let quit_id = quit_item.id().clone();
+    let actions_thread = actions.clone();
     let tray = Arc::new(WindowsTray {
         tray,
         open_item,
@@ -331,47 +338,40 @@ pub fn spawn(actions: UnboundedSender<TrayAction>) -> Option<TrayHandle> {
         pause_item,
         quit_item,
         state: std::sync::Mutex::new((0, false, false)),
-        actions: actions.clone(),
+        actions,
     });
 
     // tray-icon delivers menu clicks on the thread that owns the window loop.
     // Poll the menu channel on a helper thread so menu actions work even while
     // the window is minimized.
-    let tray_thread = tray.clone();
-    std::thread::spawn(move || {
-        let open_id = tray_thread.open_item.id().clone();
-        let check_id = tray_thread.check_item.id().clone();
-        let pause_id = tray_thread.pause_item.id().clone();
-        let quit_id = tray_thread.quit_item.id().clone();
-        loop {
-            if let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-                let action = if event.id == open_id {
-                    Some(TrayAction::Open)
-                } else if event.id == check_id {
-                    Some(TrayAction::CheckMail)
-                } else if event.id == pause_id {
-                    Some(TrayAction::TogglePause)
-                } else if event.id == quit_id {
-                    Some(TrayAction::Quit)
-                } else {
-                    None
-                };
-                if let Some(action) = action {
-                    let _ = tray_thread.actions.send(action);
-                }
+    std::thread::spawn(move || loop {
+        if let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+            let action = if event.id == open_id {
+                Some(TrayAction::Open)
+            } else if event.id == check_id {
+                Some(TrayAction::CheckMail)
+            } else if event.id == pause_id {
+                Some(TrayAction::TogglePause)
+            } else if event.id == quit_id {
+                Some(TrayAction::Quit)
+            } else {
+                None
+            };
+            if let Some(action) = action {
+                let _ = actions_thread.send(action);
             }
-            if let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-                if let tray_icon::TrayIconEvent::Click {
-                    button: tray_icon::MouseButton::Left,
-                    button_state: tray_icon::MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    let _ = tray_thread.actions.send(TrayAction::Open);
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(80));
         }
+        if let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            if let tray_icon::TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let _ = actions_thread.send(TrayAction::Open);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
     });
 
     Some(TrayHandle::Windows(tray))

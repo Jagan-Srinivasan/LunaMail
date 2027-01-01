@@ -3,6 +3,7 @@
 mod app;
 mod autostart;
 mod avatars;
+mod compose;
 mod email_render;
 mod html_view;
 mod icons;

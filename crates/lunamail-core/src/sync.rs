@@ -519,6 +519,7 @@ pub fn outgoing_from_draft(draft: &Draft, from: Address) -> OutgoingMessage {
         bcc: parse(&draft.bcc),
         subject: draft.subject.clone(),
         body: draft.body.clone(),
+        body_html: draft.body_html.clone(),
         in_reply_to: draft.in_reply_to.clone(),
         references: draft.references.clone(),
         attachments,
@@ -644,6 +645,7 @@ pub fn build_reply_draft(detail: &ThreadDetail, from: &Address, forward: bool) -
                 format!("Fwd: {}", last.subject)
             },
             body,
+            body_html: None,
             in_reply_to: String::new(),
             references: String::new(),
             attachments: Vec::new(),
@@ -669,6 +671,7 @@ pub fn build_reply_draft(detail: &ThreadDetail, from: &Address, forward: bool) -
                 format!("Re: {}", last.subject)
             },
             body: format!("\r\n\r\nOn {date}, {} wrote:\r\n{}", last.from.label(), last.body_text.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\r\n")),
+            body_html: None,
             in_reply_to: last.message_id_header.clone(),
             references,
             attachments: Vec::new(),

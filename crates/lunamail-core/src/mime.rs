@@ -445,6 +445,9 @@ pub struct OutgoingMessage {
     pub bcc: Vec<Address>,
     pub subject: String,
     pub body: String,
+    /// When present, the message is sent as multipart/alternative with a
+    /// text/plain fallback and this text/html body.
+    pub body_html: Option<String>,
     pub in_reply_to: String,
     pub references: String,
     pub attachments: Vec<OutgoingAttachment>,
@@ -472,8 +475,9 @@ fn sanitize_header(value: &str) -> String {
     value.replace(['\r', '\n'], " ").trim().to_string()
 }
 
-/// Builds a complete RFC 2822 message. Plain-text body, base64 content transfer
-/// encoding, multipart/mixed when attachments are present.
+/// Builds a complete RFC 2822 message. Text bodies use base64 content transfer
+/// encoding. An HTML body produces multipart/alternative (plain + HTML), and
+/// attachments wrap the body in multipart/mixed.
 pub fn build_raw_message(msg: &OutgoingMessage) -> Vec<u8> {
     let mut out = String::new();
     let addr_list = |list: &[Address]| list.iter().map(|a| a.label()).collect::<Vec<_>>().join(", ");
@@ -498,19 +502,40 @@ pub fn build_raw_message(msg: &OutgoingMessage) -> Vec<u8> {
     out.push_str("X-Mailer: LunaMail\r\n");
 
     let boundary = format!("lunamail-{}", uuid::Uuid::new_v4().simple());
+    let alt_boundary = format!("lunamail-alt-{}", uuid::Uuid::new_v4().simple());
+    let html = msg.body_html.as_deref().filter(|h| !h.trim().is_empty());
+    let mut body_part = String::new();
+    if let Some(html) = html {
+        body_part.push_str(&format!(
+            "Content-Type: multipart/alternative; boundary=\"{alt_boundary}\"\r\n\r\n"
+        ));
+        body_part.push_str(&format!("--{alt_boundary}\r\n"));
+        body_part.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
+        body_part.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        body_part.push_str(&wrap_base64(msg.body.as_bytes()));
+        body_part.push_str("\r\n");
+        body_part.push_str(&format!("--{alt_boundary}\r\n"));
+        body_part.push_str("Content-Type: text/html; charset=UTF-8\r\n");
+        body_part.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        body_part.push_str(&wrap_base64(html.as_bytes()));
+        body_part.push_str("\r\n");
+        body_part.push_str(&format!("--{alt_boundary}--\r\n"));
+    } else {
+        body_part.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
+        body_part.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+        body_part.push_str(&wrap_base64(msg.body.as_bytes()));
+    }
     if msg.attachments.is_empty() {
-        out.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
-        out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-        out.push_str(&wrap_base64(msg.body.as_bytes()));
+        out.push_str(&body_part);
     } else {
         out.push_str(&format!(
             "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
         ));
         out.push_str(&format!("--{boundary}\r\n"));
-        out.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
-        out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-        out.push_str(&wrap_base64(msg.body.as_bytes()));
-        out.push_str("\r\n");
+        out.push_str(&body_part);
+        if !body_part.ends_with("\r\n") {
+            out.push_str("\r\n");
+        }
         for att in &msg.attachments {
             let mime = if att.mime.is_empty() {
                 mime_guess::from_path(&att.filename)
