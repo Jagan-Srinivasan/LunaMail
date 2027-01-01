@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev dpkg-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked -p lunamail
+
+      - name: Build Linux packages
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          packaging/debian/build-deb.sh "$VERSION"
+          mkdir -p dist/portable
+          cp target/release/lunamail dist/portable/
+          cp LICENSE.md dist/portable/
+          cp assets/lunamail.desktop dist/portable/
+          tar -czf "dist/lunamail-${VERSION}-linux-x86_64.tar.gz" -C dist/portable .
+          (cd dist && sha256sum \
+            "lunamail_${VERSION}_amd64.deb" \
+            "lunamail-${VERSION}-linux-x86_64.tar.gz" \
+            > "lunamail-${VERSION}-linux-x86_64.sha256")
+          ls -l dist
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: lunamail-linux-packages
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
