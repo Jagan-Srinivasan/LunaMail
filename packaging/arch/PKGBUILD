@@ -31,7 +31,7 @@ _repo="https://github.com/Jagan-Srinivasan/LunaMail"
 # LUNAMAIL_SOURCE lets CI build from a local git-archive tarball of the current
 # commit. For normal AUR/release builds the upstream tag tarball is downloaded.
 if [[ -n "${LUNAMAIL_SOURCE:-}" ]]; then
-  source=("$LUNAMAIL_SOURCE")
+  source=("LunaMail-$pkgver.tar.gz::file://$LUNAMAIL_SOURCE")
 else
   source=("LunaMail-$pkgver.tar.gz::$_repo/archive/refs/tags/v$pkgver.tar.gz")
 fi

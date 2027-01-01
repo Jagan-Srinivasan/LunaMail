@@ -47,7 +47,8 @@ apt-get remove -y lunamail
 test ! -e /usr/bin/lunamail
 test ! -e /usr/share/applications/lunamail.desktop
 test -f /root/.config/lunamail/keep
-if dpkg -s lunamail >/dev/null 2>&1; then
+PKG_STATUS="$(dpkg-query -W -f='${Status}' lunamail 2>/dev/null || true)"
+if [[ "$PKG_STATUS" == "install ok installed" ]]; then
   echo "ERROR: package still installed"
   exit 1
 fi
