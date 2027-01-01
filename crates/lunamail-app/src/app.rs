@@ -1,0 +1,3475 @@
+use crate::html_view;
+use crate::icons::{self, Icon};
+use crate::notify;
+use crate::settings::{Settings, ThemeMode};
+use crate::theme::{self, Palette};
+use crate::tray::TrayHandle;
+use crate::worker::{Command, Event, TrayAction};
+use base64::Engine as _;
+use eframe::egui::{
+    self, Align, Align2, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
+    Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, ViewportCommand,
+};
+use lunamail_core::sync::{self, SharedState};
+use lunamail_core::{Account, Draft, Label, LabelKind, ThreadDetail, ThreadSummary};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+const SIDEBAR_EXPANDED: f32 = 256.0;
+const SIDEBAR_COLLAPSED: f32 = 72.0;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Selection {
+    Inbox,
+    Starred,
+    Sent,
+    Drafts,
+    Spam,
+    Trash,
+    AllMail,
+    Label(String),
+}
+
+impl Selection {
+    fn label_id(&self) -> Option<&str> {
+        match self {
+            Selection::Inbox => Some("INBOX"),
+            Selection::Starred => Some("STARRED"),
+            Selection::Sent => Some("SENT"),
+            Selection::Drafts => Some("DRAFT"),
+            Selection::Spam => Some("SPAM"),
+            Selection::Trash => Some("TRASH"),
+            Selection::AllMail => None,
+            Selection::Label(id) => Some(id.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum LoginState {
+    Idle,
+    Waiting(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+struct ComposeState {
+    request: u64,
+    account_id: String,
+    draft: Draft,
+    sending: bool,
+    show_cc: bool,
+    saved_snapshot: String,
+    last_autosave: Instant,
+    show_attach: bool,
+    contacts: Vec<(String, String)>,
+}
+
+impl ComposeState {
+    fn snapshot(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.draft.to,
+            self.draft.cc,
+            self.draft.bcc,
+            self.draft.subject,
+            self.draft.body,
+            self.draft.attachments.join(";")
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncState {
+    Idle,
+    Syncing,
+    Paused,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct Toast {
+    text: String,
+    error: bool,
+    born: Instant,
+}
+
+enum RowAction {
+    Open(String),
+    ToggleStar { thread_id: String, starred: bool },
+    ToggleRead { thread_id: String, unread: bool },
+    Archive(String),
+    Trash(String),
+}
+
+pub struct LunaApp {
+    /// Starred, has attachment, last 7 days.
+    filters: [bool; 3],
+    widget_tick: std::time::Instant,
+    state: SharedState,
+    settings: Settings,
+    cmd: UnboundedSender<Command>,
+    events: UnboundedReceiver<Event>,
+    tray: Option<TrayHandle>,
+    tray_tx: UnboundedSender<TrayAction>,
+    tray_actions: UnboundedReceiver<TrayAction>,
+    accounts: Vec<Account>,
+    active_account: Option<String>,
+    labels: Vec<Label>,
+    folder: Selection,
+    threads: Vec<ThreadSummary>,
+    search: String,
+    last_search: String,
+    unread_only: bool,
+    selected: Option<ThreadDetail>,
+    selected_id: Option<String>,
+    loading_thread: bool,
+    needs_refresh: bool,
+    #[allow(dead_code)]
+    needs_reload: bool,
+    sync_state: SyncState,
+    sync_message: String,
+    paused: bool,
+    last_sync: Option<i64>,
+    login: LoginState,
+    compose: Option<ComposeState>,
+    settings_open: bool,
+    toasts: Vec<Toast>,
+    next_request: u64,
+    last_theme_key: Option<(bool, [u8; 3])>,
+    last_tray_state: Option<(u32, bool, bool)>,
+    quitting: bool,
+    hidden: bool,
+    #[allow(dead_code)]
+    narrow_reader: bool,
+    last_click: Option<(String, Instant)>,
+    total_unread: u32,
+    start_hidden: bool,
+    screenshot_path: Option<std::path::PathBuf>,
+    frame_count: u32,
+    remote_query: Option<String>,
+    focus_search: bool,
+    sidebar_collapsed: bool,
+    images: html_view::ImageStore,
+    avatars: crate::avatars::AvatarStore,
+}
+
+impl LunaApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        state: SharedState,
+        settings: Settings,
+        cmd: UnboundedSender<Command>,
+        events: UnboundedReceiver<Event>,
+        tray: Option<TrayHandle>,
+        tray_tx: UnboundedSender<TrayAction>,
+        tray_actions: UnboundedReceiver<TrayAction>,
+        start_hidden: bool,
+        screenshot_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        theme::load_fonts(&cc.egui_ctx);
+        let sidebar_collapsed = settings.sidebar_collapsed;
+        let mut app = Self {
+            state,
+            settings,
+            cmd,
+            events,
+            tray,
+            tray_tx,
+            tray_actions,
+            accounts: Vec::new(),
+            active_account: None,
+            labels: Vec::new(),
+            folder: Selection::Inbox,
+            threads: Vec::new(),
+            search: String::new(),
+            last_search: String::new(),
+            unread_only: false,
+            selected: None,
+            selected_id: None,
+            loading_thread: false,
+            needs_refresh: true,
+            needs_reload: true,
+            sync_state: SyncState::Idle,
+            sync_message: String::new(),
+            paused: false,
+            last_sync: None,
+            login: LoginState::Idle,
+            compose: None,
+            filters: [false; 3],
+            widget_tick: std::time::Instant::now(),
+            settings_open: false,
+            toasts: Vec::new(),
+            next_request: 1,
+            last_theme_key: None,
+            last_tray_state: None,
+            quitting: false,
+            hidden: false,
+            narrow_reader: false,
+            last_click: None,
+            total_unread: 0,
+            start_hidden,
+            screenshot_path,
+            frame_count: 0,
+            remote_query: None,
+            focus_search: false,
+            sidebar_collapsed,
+            images: html_view::ImageStore::new(),
+            avatars: crate::avatars::AvatarStore::new(),
+        };
+        app.reload();
+        app
+    }
+
+    fn send(&self, cmd: Command) {
+        let _ = self.cmd.send(cmd);
+    }
+
+    fn active_account(&self) -> Option<&Account> {
+        let id = self.active_account.as_ref()?;
+        self.accounts.iter().find(|a| &a.id == id)
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        let text = clean_toast_text(&text.into());
+        self.toasts.push(Toast {
+            text,
+            error,
+            born: Instant::now(),
+        });
+        if self.toasts.len() > 5 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn show_window(&mut self, ctx: &Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    /// Reloads accounts, labels, threads and unread counts from the local cache.
+    fn reload(&mut self) {
+        self.accounts = self.state.db.accounts().unwrap_or_default();
+        if self.active_account.is_none()
+            || !self.accounts.iter().any(|a| Some(&a.id) == self.active_account.as_ref())
+        {
+            self.active_account = self.accounts.first().map(|a| a.id.clone());
+            self.selected = None;
+            self.selected_id = None;
+        }
+        self.labels = self
+            .active_account
+            .as_deref()
+            .and_then(|id| self.state.db.labels(id).ok())
+            .unwrap_or_default();
+
+        let label_id = self.folder.label_id().map(|s| s.to_string());
+        // A Gmail search (entered with Enter) returns full threads; show all of
+        // them. Typing only filters the locally cached list by substring.
+        let remote_active = self
+            .remote_query
+            .as_deref()
+            .map(|q| q == self.search.trim())
+            .unwrap_or(false);
+        let query = if self.search.trim().is_empty() || remote_active {
+            None
+        } else {
+            Some(self.search.trim().to_string())
+        };
+        self.threads = self
+            .active_account
+            .as_deref()
+            .and_then(|id| {
+                self.state
+                    .db
+                    .list_threads(id, label_id.as_deref(), query.as_deref(), 300, 0)
+                    .ok()
+            })
+            .unwrap_or_default();
+        let [starred, attached, recent] = self.filters;
+        let week_ago = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64 - 7 * 86_400_000);
+        self.threads.retain(|t| (!starred || t.starred) && (!attached || t.has_attachment)
+            && (!recent || t.date >= week_ago));
+        if self.unread_only {
+            self.threads.retain(|t| t.unread);
+        }
+        self.total_unread = self
+            .accounts
+            .iter()
+            .map(|a| self.state.db.unread_inbox_count(&a.id).unwrap_or(0))
+            .sum();
+        if let Some(tray) = &self.tray {
+            let syncing = self.sync_state == SyncState::Syncing;
+            let state = (self.total_unread, self.paused, syncing);
+            if self.last_tray_state != Some(state) {
+                tray.set_state(self.total_unread, self.paused, syncing);
+                self.last_tray_state = Some(state);
+            }
+        }
+    }
+
+    /// Requests any inline CID images referenced by the HTML body that are not
+    /// cached yet. Fetched bytes come back as `Event::InlineImage`.
+    fn request_inline_images(&mut self, detail: &ThreadDetail) {
+        let cid_key = |raw: &str| raw.trim().trim_matches('<').trim_matches('>').trim().trim_start_matches("cid:").to_ascii_lowercase();
+        for msg in &detail.messages {
+            // Inline parts embedded directly in the Gmail payload need no network fetch.
+            for part in &msg.inline_parts {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(part.data_base64.trim()) {
+                    self.images.register_cid_data(&part.content_id, &part.mime, &bytes);
+                }
+            }
+            let Some(html) = msg.body_html.as_deref() else { continue };
+            let lower = html.to_ascii_lowercase();
+            let mut pos = 0usize;
+            while let Some(rel) = lower[pos..].find("cid:") {
+                let start = pos + rel + 4;
+                let end = html[start..].find(|c: char| matches!(c, '"' | '\'' | '>' | ' ' | '\n' | '\r'))
+                    .map(|e| start + e)
+                    .unwrap_or(html.len());
+                let cid = cid_key(&html[start..end]);
+                if self.images.is_cid_missing(&cid) {
+                    if let Some(att) = msg.attachments.iter().find(|a| {
+                        !a.content_id.is_empty() && cid_key(&a.content_id) == cid
+                    }) {
+                        self.send(Command::FetchInline {
+                            account_id: msg.account_id.clone(),
+                            message_id: att.message_id.clone(),
+                            attachment_id: att.attachment_id.clone(),
+                            content_id: cid.clone(),
+                            mime: att.mime.clone(),
+                        });
+                        self.images.mark_cid_pending(&cid);
+                    }
+                }
+                pos = end;
+            }
+        }
+    }
+
+    fn select_thread(&mut self, account_id: String, thread_id: String) {
+        let was_unread = self
+            .state
+            .db
+            .thread_detail(&account_id, &thread_id)
+            .ok()
+            .flatten()
+            .map(|d| d.summary.unread)
+            .unwrap_or(false);
+        self.selected_id = Some(thread_id.clone());
+        self.loading_thread = true;
+        if let Some(cached) = self
+            .state
+            .db
+            .thread_detail(&account_id, &thread_id)
+            .ok()
+            .flatten()
+        {
+            self.selected = Some(cached);
+            self.loading_thread = false;
+        }
+        self.send(Command::LoadThread {
+            account_id: account_id.clone(),
+            thread_id: thread_id.clone(),
+        });
+        if was_unread {
+            self.send(Command::MarkRead {
+                account_id,
+                thread_id,
+                unread: false,
+            });
+        }
+    }
+
+    fn open_compose(&mut self, draft: Draft, account_id: String) {
+        let request = self.next_request;
+        self.next_request += 1;
+        let mut draft = draft;
+        draft.account_id = account_id.clone();
+        // Suggestions come from people in recently synced mail.
+        let mut seen = std::collections::HashSet::new();
+        let mut contacts = Vec::new();
+        for t in self.state.db.list_threads(&account_id, None, None, 1000, 0).unwrap_or_default() {
+            let from = (t.from_name.clone(), t.from_email.clone());
+            for (name, email) in std::iter::once(from).chain(t.participants.into_iter().map(|a| (a.name, a.email))) {
+                if email.contains('@') && seen.insert(email.to_ascii_lowercase()) {
+                    contacts.push((name, email));
+                }
+            }
+        }
+        let mut state = ComposeState {
+            contacts,
+            request,
+            account_id,
+            draft,
+            sending: false,
+            show_cc: false,
+            saved_snapshot: String::new(),
+            last_autosave: Instant::now(),
+            show_attach: false,
+        };
+        if !state.draft.cc.is_empty() || !state.draft.bcc.is_empty() {
+            state.show_cc = true;
+        }
+        state.saved_snapshot = state.snapshot();
+        self.compose = Some(state);
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.settings.sidebar_collapsed = self.sidebar_collapsed;
+        self.settings.save();
+    }
+
+    // ------------------------------------------------------------------
+    // Events and tray actions
+    // ------------------------------------------------------------------
+
+    fn handle_events(&mut self, ctx: &Context) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::SignInStatus(msg) => {
+                    self.login = LoginState::Waiting(msg);
+                }
+                Event::SignedIn(account) => {
+                    self.login = LoginState::Idle;
+                    self.active_account = Some(account.id.clone());
+                    self.folder = Selection::Inbox;
+                    self.toast(format!("Signed in as {}", account.email), false);
+                    self.needs_refresh = true;
+                }
+                Event::SignInFailed(err) => {
+                    self.login = LoginState::Error(err);
+                }
+                Event::SyncStarted { .. } => {
+                    crate::widget::set_sync_status(true, None);
+                    self.sync_state = SyncState::Syncing;
+                    self.sync_message = "Checking mail…".into();
+                    self.needs_refresh = true;
+                }
+                Event::SyncProgress(msg) => {
+                    self.sync_state = SyncState::Syncing;
+                    self.sync_message = msg;
+                }
+                Event::SyncFinished(report) => {
+                    crate::widget::set_sync_status(false, None);
+                    self.last_sync = Some(report.synced_at);
+                    self.sync_state = if self.paused {
+                        SyncState::Paused
+                    } else {
+                        SyncState::Idle
+                    };
+                    self.sync_message.clear();
+                    for notice in &report.new_mail {
+                        self.toast(format!("New mail from {}", notice.from), false);
+                        if self.settings.notifications {
+                            notify::notify_mail(
+                                &notice.account_id,
+                                &notice.thread_id,
+                                &notice.from,
+                                &notice.subject,
+                                &notice.snippet,
+                                self.tray_tx.clone(),
+                            );
+                        }
+                    }
+                    self.needs_refresh = true;
+                }
+                Event::SyncError { message, .. } => {
+                    crate::widget::set_sync_status(false, Some(&message));
+                    self.sync_state = SyncState::Error;
+                    self.sync_message = message.clone();
+                    self.needs_refresh = true;
+                }
+                Event::SyncIdle => {
+                    if self.sync_state != SyncState::Error {
+                        crate::widget::set_sync_status(false, None);
+                    }
+                    if self.sync_state == SyncState::Syncing {
+                        self.sync_state = if self.paused {
+                            SyncState::Paused
+                        } else {
+                            SyncState::Idle
+                        };
+                    }
+                    self.sync_message.clear();
+                    self.needs_refresh = true;
+                }
+                Event::Refresh => {
+                    self.needs_refresh = true;
+                }
+                Event::ThreadLoaded(detail) => {
+                    let matches = self.selected_id.as_deref() == Some(detail.summary.id.as_str());
+                    if matches || self.compose.is_none() {
+                        if self.selected_id.is_none() {
+                            self.selected_id = Some(detail.summary.id.clone());
+                        }
+                        if matches {
+                            self.request_inline_images(&detail);
+                            self.selected = Some(detail);
+                            self.loading_thread = false;
+                        }
+                    }
+                    self.needs_refresh = true;
+                }
+                Event::InlineImage { content_id, mime, bytes } => {
+                    self.images.register_cid_data(&content_id, &mime, &bytes);
+                    ctx.request_repaint();
+                }
+                Event::ThreadRemoved { account_id, thread_id } => {
+                    if self.selected_id.as_deref() == Some(thread_id.as_str()) {
+                        self.selected = None;
+                        self.selected_id = None;
+                        self.loading_thread = false;
+                    }
+                    let _ = account_id;
+                    self.needs_refresh = true;
+                }
+                Event::Sent { request, detail } => {
+                    let ours = self
+                        .compose
+                        .as_ref()
+                        .map(|c| c.request == request)
+                        .unwrap_or(false);
+                    if ours {
+                        self.compose = None;
+                        self.toast("Message sent", false);
+                        if self.selected_id.is_none() {
+                            self.selected_id = Some(detail.summary.id.clone());
+                        }
+                        self.selected = Some(detail);
+                    }
+                    self.needs_refresh = true;
+                }
+                Event::SentFailed { request } => {
+                    if let Some(c) = self.compose.as_mut() {
+                        if c.request == request {
+                            c.sending = false;
+                        }
+                    }
+                }
+                Event::DraftSaved { request, draft_id } => {
+                    if let Some(c) = self.compose.as_mut() {
+                        if c.request == request {
+                            c.draft.editing_draft_id = Some(draft_id);
+                            c.saved_snapshot = c.snapshot();
+                        }
+                    }
+                    self.needs_refresh = true;
+                }
+                Event::AttachmentOpened { ok, message, .. } => {
+                    self.toast(message, !ok);
+                }
+                Event::Toast { message, error } => {
+                    self.toast(message, error);
+                }
+            }
+        }
+
+        // Wake up the UI periodically so events, notifications and tray actions
+        // are handled even when there is no input.
+        ctx.request_repaint_after(Duration::from_millis(150));
+    }
+
+    fn handle_widget_commands(&mut self, ctx: &Context) {
+        if self.widget_tick.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.widget_tick = std::time::Instant::now();
+        for cmd in crate::widget::take() {
+            let arg = |i: usize| cmd.get(i).cloned().unwrap_or_default();
+            let (name, account_id, thread_id) = (arg(0), arg(1), arg(2));
+            match name.as_str() {
+                "show" => self.show_window(ctx),
+                "sync" => self.send(Command::Sync { notify: true }),
+                "clear-unread" => {
+                    for account in self.state.db.accounts().unwrap_or_default() {
+                        for thread in self.state.db.list_threads(&account.id, Some("INBOX"), None, 2000, 0).unwrap_or_default() {
+                            if thread.unread {
+                                self.send(Command::MarkRead { account_id: account.id.clone(), thread_id: thread.id, unread: false });
+                            }
+                        }
+                    }
+                }
+                "compose" => {
+                    if let Some(id) = self.active_account().map(|a| a.id.clone()) {
+                        self.show_window(ctx);
+                        self.settings_open = false;
+                        if self.compose.is_none() {
+                            self.open_compose(Draft::default(), id);
+                        }
+                    }
+                }
+                _ if thread_id.is_empty() => {}
+                "open" => {
+                    self.show_window(ctx);
+                    self.settings_open = false;
+                    self.active_account = Some(account_id.clone());
+                    self.folder = Selection::Inbox;
+                    self.needs_refresh = true;
+                    self.select_thread(account_id, thread_id);
+                }
+                "read" => self.send(Command::MarkRead { account_id, thread_id, unread: false }),
+                "unread" => self.send(Command::MarkRead { account_id, thread_id, unread: true }),
+                "archive" => self.send(Command::Archive { account_id, thread_id }),
+                "trash" => self.send(Command::Trash { account_id, thread_id }),
+                "star" => self.send(Command::ToggleStar { account_id, thread_id, starred: true }),
+                "unstar" => self.send(Command::ToggleStar { account_id, thread_id, starred: false }),
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_tray_actions(&mut self, ctx: &Context) {
+        let mut actions = Vec::new();
+        while let Ok(a) = self.tray_actions.try_recv() {
+            actions.push(a);
+        }
+        for action in actions {
+            match action {
+                TrayAction::Open => {
+                    self.show_window(ctx);
+                }
+                TrayAction::OpenThread { account_id, thread_id } => {
+                    self.show_window(ctx);
+                    self.active_account = Some(account_id.clone());
+                    self.folder = Selection::Inbox;
+                    self.search.clear();
+                    self.needs_refresh = true;
+                    self.select_thread(account_id, thread_id);
+                }
+                TrayAction::CheckMail => {
+                    self.send(Command::Sync { notify: true });
+                }
+                TrayAction::TogglePause => {
+                    self.toggle_pause();
+                }
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Show or hide the tray icon at runtime, without a restart.
+    fn apply_tray_visibility(&mut self, visible: bool) {
+        if !visible {
+            if let Some(tray) = &self.tray {
+                tray.set_visible(false);
+            }
+            // The Linux StatusNotifierItem service stops for good; drop the
+            // handle so a fresh tray can be spawned when it is shown again.
+            #[cfg(target_os = "linux")]
+            {
+                self.tray = None;
+            }
+            return;
+        }
+        match &self.tray {
+            Some(tray) => tray.set_visible(true),
+            None => {
+                self.tray = crate::tray::spawn(self.tray_tx.clone());
+                self.last_tray_state = None;
+            }
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.send(Command::SetPaused(self.paused));
+        self.sync_state = if self.paused {
+            SyncState::Paused
+        } else {
+            SyncState::Idle
+        };
+        let msg = if self.paused {
+            "Sync paused"
+        } else {
+            "Sync resumed"
+        };
+        self.toast(msg, false);
+    }
+
+    fn palette_for(&self, ctx: &Context) -> Palette {
+        let dark = match self.settings.theme {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => ctx
+                .system_theme()
+                .map(|t| t == egui::Theme::Dark)
+                .unwrap_or(true),
+        };
+        self.settings
+            .skin
+            .as_deref()
+            .and_then(theme::skin_palette)
+            .unwrap_or_else(|| theme::palette(dark, self.settings.accent))
+    }
+
+    // ------------------------------------------------------------------
+    // Main UI
+    // ------------------------------------------------------------------
+
+    fn ui_login(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+            let frame = theme::card_frame(p, self.settings.glass).inner_margin(Margin::same(40));
+            frame.show(ui, |ui| {
+                ui.set_width(360.0);
+                ui.vertical_centered(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(92.0), Sense::hover());
+                    theme::draw_logo(ui.painter(), rect.center(), 92.0, p.accent, p.surface);
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("LunaMail")
+                            .font(FontId::proportional(32.0))
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("A calm, fast Gmail client")
+                            .size(14.5)
+                            .color(p.text_dim),
+                    );
+                    ui.add_space(24.0);
+                    match &self.login {
+                        LoginState::Waiting(msg) => {
+                            ui.add(egui::Spinner::new().size(26.0).color(p.accent));
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(msg).color(p.text_dim).size(13.5));
+                            ui.add_space(6.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Cancel").color(p.text_dim).size(13.5),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                self.send(Command::CancelSignIn);
+                                self.login = LoginState::Idle;
+                            }
+                        }
+                        LoginState::Error(err) => {
+                            ui.add(
+                                egui::Label::new(RichText::new(err).size(13.0).color(p.danger))
+                                    .wrap(),
+                            );
+                            ui.add_space(12.0);
+                            if google_button(ui, p).clicked() {
+                                self.start_sign_in(None);
+                            }
+                        }
+                        LoginState::Idle => {
+                            if google_button(ui, p).clicked() {
+                                self.start_sign_in(None);
+                            }
+                            ui.add_space(12.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "LunaMail opens Google in your browser and keeps your refresh token in the OS keyring. Your mail stays on this computer.",
+                                    )
+                                    .size(12.0)
+                                    .color(p.text_faint),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn start_sign_in(&mut self, hint: Option<String>) {
+        self.login = LoginState::Waiting("Opening your browser…".into());
+        self.send(Command::SignIn { hint });
+    }
+
+    fn ui_topbar(&mut self, ui: &mut Ui, p: &Palette) {
+        let full_w = ui.available_width();
+        let compact = full_w < 760.0;
+        let show_status = !compact && full_w >= 980.0;
+        let (dot, status_text) = match self.sync_state {
+            SyncState::Syncing => (p.warning, "Syncing…".to_string()),
+            SyncState::Paused => (p.text_faint, "Paused".to_string()),
+            SyncState::Error => (p.danger, "Offline".to_string()),
+            SyncState::Idle => {
+                let text = if self.last_sync.is_some() {
+                    "Up to date".to_string()
+                } else {
+                    "Not synced".to_string()
+                };
+                (p.success, text)
+            }
+        };
+        let status_text_w = ui
+            .painter()
+            .layout_no_wrap(
+                status_text.clone(),
+                FontId::proportional(12.5),
+                p.text_dim,
+            )
+            .size()
+            .x;
+        let status_w = (status_text_w + 27.0).ceil();
+        let icons_w = 3.0 * 34.0 + 8.0 + 2.0 * 2.0;
+        let right_w = if show_status {
+            16.0 + icons_w + 14.0 + 1.0 + status_w
+        } else {
+            16.0 + 4.0 * 34.0 + 8.0 + 3.0 * 2.0
+        };
+        let brand_w = 19.0 + 34.0 + 12.0 + 28.0 + 8.0 + 94.0;
+        let avail_mid = (full_w - brand_w).max(0.0);
+        let search_w = (avail_mid - right_w - 24.0).clamp(120.0, 720.0);
+        let gap = ((avail_mid - search_w - right_w) * 0.5).max(0.0);
+        let edit_id = egui::Id::unique("lunamail_topbar_search");
+        let focused = ui.memory(|m| m.has_focus(edit_id));
+
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(19.0);
+            let toggle_tip = if self.sidebar_collapsed { "Expand sidebar" } else { "Collapse sidebar" };
+            if icon_button(ui, p, Icon::Menu).on_hover_text(toggle_tip).clicked() {
+                self.toggle_sidebar();
+            }
+            ui.add_space(12.0);
+            let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+            theme::draw_logo(ui.painter(), logo_rect.center(), 28.0, p.accent, p.bg);
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("LunaMail")
+                    .font(FontId::proportional(19.0))
+                    .strong()
+                    .color(p.text),
+            );
+
+            ui.add_space(gap);
+
+            // Compact Material search field, centred between brand and actions.
+            let inner_w = (search_w - 28.0).max(60.0);
+            let show_shortcut = search_w > 330.0 && self.search.is_empty() && !focused;
+            let shortcut_w = if show_shortcut { 46.0 } else { 0.0 };
+            let clear_w = if self.search.is_empty() { 0.0 } else { 26.0 };
+            let stroke = if focused {
+                Stroke::new(1.5, p.accent)
+            } else {
+                Stroke::new(1.0, with_alpha(p.border, 170))
+            };
+            Frame::new()
+                .fill(p.surface)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(20))
+                .inner_margin(Margin::symmetric(14, 2))
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 32.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                        draw_search_icon(
+                            ui.painter(),
+                            icon_rect.center(),
+                            if focused { p.accent } else { p.text_faint },
+                        );
+                        let response = ui.add(
+                            TextEdit::singleline(&mut self.search)
+                                .id(edit_id)
+                                .hint_text(
+                                    RichText::new("Search mail").color(p.text_faint),
+                                )
+                                .frame(Frame::new())
+                                .align(Align2::LEFT_CENTER)
+                                .desired_width(
+                                    (inner_w - 15.0 - 8.0 - 8.0 - clear_w - shortcut_w)
+                                        .max(50.0),
+                                )
+                                .font(FontId::proportional(14.0)),
+                        );
+                        if self.focus_search {
+                            response.request_focus();
+                            self.focus_search = false;
+                        }
+                        if response.changed() {
+                            self.remote_query = None;
+                            self.needs_refresh = true;
+                        }
+                        if response.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !self.search.trim().is_empty()
+                        {
+                            let q = self.search.trim().to_string();
+                            self.remote_query = Some(q.clone());
+                            self.last_search = q.clone();
+                            self.send(Command::Search { query: q });
+                        }
+                        if !self.search.is_empty() {
+                            let (crect, cresp) =
+                                ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                            if cresp.hovered() {
+                                ui.painter().circle_filled(
+                                    crect.center(),
+                                    11.0,
+                                    hover_with(p.hover, 1.0),
+                                );
+                            }
+                            ui.painter().text(
+                                crect.center(),
+                                Align2::CENTER_CENTER,
+                                "✕",
+                                FontId::proportional(11.5),
+                                p.text_dim,
+                            );
+                            if cresp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Clear search")
+                                .clicked()
+                            {
+                                self.search.clear();
+                                self.needs_refresh = true;
+                            }
+                        } else if show_shortcut {
+                            Frame::new()
+                                .fill(p.surface_alt)
+                                .stroke(Stroke::new(1.0, with_alpha(p.border, 120)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Ctrl F").size(10.5).color(p.text_faint),
+                                    );
+                                });
+                        }
+                        },
+                    );
+                });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.add_space(16.0);
+                self.ui_account_menu(ui, p);
+                ui.add_space(6.0);
+                if icon_button(ui, p, Icon::Settings).on_hover_text("Settings").clicked() {
+                    self.settings_open = !self.settings_open;
+                }
+                let dark_now = p.dark;
+                if icon_button(ui, p, if dark_now { Icon::Sun } else { Icon::Moon })
+                    .on_hover_text(if dark_now { "Light theme" } else { "Dark theme" })
+                    .clicked()
+                {
+                    self.settings.skin = None;
+                    self.settings.theme = if dark_now {
+                        ThemeMode::Light
+                    } else {
+                        ThemeMode::Dark
+                    };
+                    self.settings.save();
+                    self.last_theme_key = None;
+                }
+                if show_status {
+                    ui.add_space(6.0);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
+                    ui.painter().rect_filled(r, 0.0, with_alpha(p.border, 170));
+                    ui.add_space(6.0);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(status_w, 28.0), Sense::click());
+                    let hov = ui.ctx().animate_bool_with_time(
+                        ui.scope_id().with("topbar_status"),
+                        resp.hovered(),
+                        0.12,
+                    );
+                    if hov > 0.0 {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(14), hover_with(p.hover, hov));
+                    }
+                    ui.painter().circle_filled(
+                        Pos2::new(rect.left() + 8.0, rect.center().y),
+                        3.5,
+                        dot,
+                    );
+                    ui.painter().text(
+                        Pos2::new(rect.left() + 18.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &status_text,
+                        FontId::proportional(12.5),
+                        p.text_dim,
+                    );
+                    let resp = resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Check mail now");
+                    if resp.clicked() {
+                        self.send(Command::Sync { notify: true });
+                    }
+                } else if icon_button(ui, p, Icon::Refresh)
+                    .on_hover_text("Check mail now")
+                    .clicked()
+                {
+                    self.send(Command::Sync { notify: true });
+                }
+            });
+        });
+        // Hairline under the top bar.
+        let r = ui.max_rect();
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                Pos2::new(r.left(), r.bottom() - 1.0),
+                Pos2::new(r.right(), r.bottom()),
+            ),
+            0.0,
+            with_alpha(p.border, 120),
+        );
+    }
+
+    fn labels_menu(&mut self, ui: &mut Ui, p: &Palette, labels: Vec<Label>, collapsed: bool) -> Option<Selection> {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
+        let active = matches!(self.folder, Selection::Label(_));
+        let painter = ui.painter();
+        if active || resp.hovered() {
+            painter.rect_filled(rect.shrink2(Vec2::new(12.0, 2.0)), CornerRadius::same(18), p.accent_soft);
+        }
+        let c = Pos2::new(if collapsed { rect.center().x } else { rect.left() + 34.0 }, rect.center().y);
+        let points = [(-8.0, -6.0), (3.0, -6.0), (9.0, 0.0), (3.0, 6.0), (-8.0, 6.0)]
+            .map(|(x, y)| c + Vec2::new(x, y));
+        painter.add(egui::Shape::closed_line(points.to_vec(), Stroke::new(1.6, p.text_dim)));
+        if !collapsed {
+            painter.text(Pos2::new(rect.left() + 56.0, c.y), Align2::LEFT_CENTER, "Labels",
+                FontId::proportional(13.5), p.text);
+        }
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        if !collapsed {
+            let id = egui::Id::unique("labels_open");
+            let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+            if resp.clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_temp(id, open));
+            }
+            // Chevron drawn as lines: the default fonts have no triangle glyph.
+            let m = Pos2::new(rect.right() - 32.0, c.y);
+            let d = if open { -3.0 } else { 3.0 };
+            ui.painter().add(egui::Shape::line(
+                vec![m + Vec2::new(-5.0, -d), m + Vec2::new(0.0, d), m + Vec2::new(5.0, -d)],
+                Stroke::new(1.6, p.text_dim)));
+            let mut picked = None;
+            if open {
+                ScrollArea::vertical().id_salt("labels_list").max_height(240.0).show(ui, |ui| {
+                    if labels.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(56.0);
+                            ui.label(RichText::new("No labels yet").size(12.5).color(p.text_faint));
+                        });
+                    }
+                    for label in &labels {
+                        let selection = Selection::Label(label.id.clone());
+                        let (r, row) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 30.0), Sense::click());
+                        let selected = self.folder == selection;
+                        if selected || row.hovered() {
+                            ui.painter().rect_filled(r.shrink2(Vec2::new(12.0, 1.0)),
+                                CornerRadius::same(14), if selected { p.selected } else { p.hover });
+                        }
+                        let color = label.color.as_deref().and_then(parse_hex).unwrap_or(p.accent);
+                        ui.painter().circle_filled(Pos2::new(r.left() + 42.0, r.center().y), 5.0, color);
+                        draw_text_elided(ui.painter(), Pos2::new(r.left() + 56.0, r.center().y - 8.0),
+                            &label.name, FontId::proportional(13.0), p.text,
+                            r.width() - 110.0, selected);
+                        if label.unread > 0 {
+                            ui.painter().text(Pos2::new(r.right() - 24.0, r.center().y),
+                                Align2::RIGHT_CENTER, label.unread.to_string(),
+                                FontId::proportional(12.0), p.text_dim);
+                        }
+                        if row.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            picked = Some(selection);
+                        }
+                    }
+                });
+            }
+            return picked;
+        }
+        let resp = resp.on_hover_text("Labels");
+        let mut picked = None;
+        egui::Popup::menu(&resp).show(|ui| {
+            ui.set_min_width(200.0);
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                if labels.is_empty() {
+                    ui.label("No labels yet");
+                }
+                for label in &labels {
+                    let selection = Selection::Label(label.id.clone());
+                    let color = label.color.as_deref().and_then(parse_hex).unwrap_or(p.accent);
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                        ui.painter().rect_filled(dot, CornerRadius::same(3), color);
+                        let text = if label.unread > 0 {
+                            format!("{}  ({})", label.name, label.unread)
+                        } else {
+                            label.name.clone()
+                        };
+                        if ui.selectable_label(self.folder == selection, text).clicked() {
+                            picked = Some(selection);
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        });
+        picked
+    }
+
+    fn ui_account_menu(&mut self, ui: &mut Ui, p: &Palette) {
+        let me = self.active_account().cloned();
+        let (name, email, picture) = me
+            .map(|a| (a.name, a.email, a.picture))
+            .unwrap_or_default();
+        let initials = initials_for(&name, &email);
+        let color = theme::avatar_color(&email, p.dark);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+        self.avatars.draw(ui.painter(), rect.center(), 16.0, &email, picture.as_deref(), &initials, color, picture.is_some());
+        if resp.hovered() {
+            ui.painter().circle_stroke(rect.center(), 17.0, Stroke::new(1.5, p.accent));
+        }
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        let accounts = self.accounts.clone();
+        let active = self.active_account.clone();
+        let mut switch: Option<String> = None;
+        let mut add = false;
+        let mut manage = false;
+        let avatars = &mut self.avatars;
+        egui::Popup::menu(&resp).show(|ui| {
+            ui.set_width(280.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mut row = |ui: &mut Ui, pic: Option<(&str, &str, Option<&str>)>, title: &str, sub: &str, size: f32| {
+                let h = if pic.is_some() { size + 16.0 } else { 34.0 };
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(280.0, h), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, CornerRadius::same(10), p.hover);
+                }
+                let mut x = r.left() + 12.0;
+                if let Some((name, mail, photo)) = pic {
+                    avatars.draw(ui.painter(), Pos2::new(x + size * 0.5, r.center().y), size * 0.5, mail,
+                        photo, &initials_for(name, mail), theme::avatar_color(mail, p.dark), photo.is_some());
+                    x += size + 12.0;
+                }
+                let w = r.right() - x - 8.0;
+                let y = if sub.is_empty() { r.center().y - 8.0 } else { r.center().y - 17.0 };
+                draw_text_elided(ui.painter(), Pos2::new(x, y), title, FontId::proportional(13.5), p.text, w, false);
+                if !sub.is_empty() {
+                    draw_text_elided(ui.painter(), Pos2::new(x, r.center().y + 2.0), sub,
+                        FontId::proportional(12.0), p.text_dim, w, false);
+                }
+                resp.on_hover_cursor(CursorIcon::PointingHand)
+            };
+            let title = if name.is_empty() { &email } else { &name };
+            let sub = if name.is_empty() { "" } else { email.as_str() };
+            if row(ui, Some((&name, &email, picture.as_deref())), title, sub, 44.0)
+                .on_hover_text("Manage your Google Account").clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://myaccount.google.com/"));
+            }
+            ui.separator();
+            for acc in accounts.iter().filter(|a| Some(&a.id) != active.as_ref()) {
+                let title = if acc.name.is_empty() { &acc.email } else { &acc.name };
+                let sub = if acc.name.is_empty() { "" } else { acc.email.as_str() };
+                if row(ui, Some((&acc.name, &acc.email, acc.picture.as_deref())), title, sub, 30.0).clicked() {
+                    switch = Some(acc.id.clone());
+                    ui.close();
+                }
+            }
+            add = row(ui, None, "Add another account", "", 0.0).clicked();
+            manage = row(ui, None, "Manage accounts and sign out", "", 0.0).clicked();
+            if add || manage {
+                ui.close();
+            }
+        });
+        if manage {
+            self.settings_open = true;
+        }
+        if let Some(id) = switch {
+            self.active_account = Some(id);
+            self.folder = Selection::Inbox;
+            self.selected = None;
+            self.selected_id = None;
+            self.needs_refresh = true;
+        }
+        if add {
+            self.start_sign_in(None);
+        }
+    }
+
+    fn ui_sidebar(&mut self, ui: &mut Ui, p: &Palette, collapsed: bool) {
+        if collapsed {
+            self.ui_sidebar_collapsed(ui, p);
+            return;
+        }
+        ui.add_space(8.0);
+
+        let mut compose_clicked = false;
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(140.0, 56.0), Sense::click());
+            let fill = if resp.hovered() { p.selected.gamma_multiply(0.85) } else { p.selected };
+            ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+            icons::draw(ui.painter(), Icon::Compose, Pos2::new(rect.left() + 28.0, rect.center().y), 20.0, p.text);
+            ui.painter().text(
+                Pos2::new(rect.left() + 52.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                "Compose",
+                FontId::proportional(15.0),
+                p.text,
+            );
+            compose_clicked = resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("New message (Ctrl+N)")
+                .clicked();
+        });
+        if compose_clicked {
+            if let Some(acc) = self.active_account().map(|a| a.id.clone()) {
+                self.settings_open = false;
+                self.open_compose(Draft::default(), acc);
+            }
+        }
+        ui.add_space(12.0);
+
+        let labels = self.labels.clone();
+        let mut new_folder: Option<Selection> = None;
+
+        ScrollArea::vertical()
+            .id_salt("sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Navigation
+                let count_for = |id: &str| -> u32 {
+                    labels
+                        .iter()
+                        .find(|l| l.id == id)
+                        .map(|l| l.unread)
+                        .unwrap_or(0)
+                };
+                let items: [(Selection, &str, Icon, u32); 7] = [
+                    (Selection::Inbox, "Inbox", Icon::Inbox, count_for("INBOX")),
+                    (Selection::Starred, "Starred", Icon::Star, 0),
+                    (Selection::Sent, "Sent", Icon::Send, 0),
+                    (Selection::Drafts, "Drafts", Icon::Draft, count_for("DRAFT")),
+                    (Selection::AllMail, "All Mail", Icon::Mail, 0),
+                    (Selection::Spam, "Spam", Icon::Spam, count_for("SPAM")),
+                    (Selection::Trash, "Trash", Icon::Trash, 0),
+                ];
+                for (sel, name, icon, count) in items {
+                    let selected = self.folder == sel;
+                    let mut clicked = false;
+                    ui.horizontal(|ui| {
+                        if self.nav_row(ui, p, icon, name, count, selected).clicked() {
+                            clicked = true;
+                        }
+                    });
+                    if clicked && !selected {
+                        new_folder = Some(sel);
+                    }
+                }
+
+                let user_labels: Vec<&Label> = labels
+                    .iter()
+                    .filter(|l| l.kind == LabelKind::User && is_visible_label(&l.id, &l.name))
+                    .collect();
+                if !user_labels.is_empty() {
+                    ui.add_space(8.0);
+                    let list = user_labels.into_iter().map(|l| l.clone()).collect();
+                    if let Some(sel) = self.labels_menu(ui, p, list, false) {
+                        new_folder = Some(sel);
+                    }
+
+                }
+                ui.add_space(16.0);
+            });
+
+        if let Some(sel) = new_folder {
+            self.folder = sel;
+            self.selected = None;
+            self.selected_id = None;
+            self.settings_open = false;
+            self.needs_refresh = true;
+        }
+    }
+
+    fn ui_sidebar_collapsed(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.add_space(12.0);
+
+        let mut compose_clicked = false;
+        ui.vertical_centered(|ui| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
+            let hov = ui
+                .ctx()
+                .animate_bool_with_time(ui.scope_id().with("rail_compose"), resp.hovered(), 0.12);
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(16), p.selected);
+            icons::draw(painter, Icon::Compose, rect.center(), 20.0, p.text);
+            let _ = hov;
+            if resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("New message (Ctrl+N)")
+                .clicked()
+            {
+                compose_clicked = true;
+            }
+        });
+        if compose_clicked {
+            if let Some(acc) = self.active_account().map(|a| a.id.clone()) {
+                self.settings_open = false;
+                self.open_compose(Draft::default(), acc);
+            }
+        }
+        ui.add_space(12.0);
+
+        let labels = self.labels.clone();
+        let mut new_folder: Option<Selection> = None;
+
+        ScrollArea::vertical()
+            .id_salt("rail_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let count_for = |id: &str| -> u32 {
+                    labels
+                        .iter()
+                        .find(|l| l.id == id)
+                        .map(|l| l.unread)
+                        .unwrap_or(0)
+                };
+                let items: [(Selection, &str, Icon, u32); 7] = [
+                    (Selection::Inbox, "Inbox", Icon::Inbox, count_for("INBOX")),
+                    (Selection::Starred, "Starred", Icon::Star, 0),
+                    (Selection::Sent, "Sent", Icon::Send, 0),
+                    (Selection::Drafts, "Drafts", Icon::Draft, count_for("DRAFT")),
+                    (Selection::AllMail, "All Mail", Icon::Mail, 0),
+                    (Selection::Spam, "Spam", Icon::Spam, count_for("SPAM")),
+                    (Selection::Trash, "Trash", Icon::Trash, 0),
+                ];
+                for (sel, name, icon, count) in items {
+                    let selected = self.folder == sel;
+                    let tip = if count > 0 {
+                        format!("{name} ({count})")
+                    } else {
+                        name.to_string()
+                    };
+                    if self
+                        .nav_icon_row(ui, p, icon, count, selected, &tip)
+                        .clicked()
+                        && !selected
+                    {
+                        new_folder = Some(sel);
+                    }
+                }
+                let user_labels: Vec<&Label> = labels
+                    .iter()
+                    .filter(|l| l.kind == LabelKind::User && is_visible_label(&l.id, &l.name))
+                    .collect();
+                if !user_labels.is_empty() {
+                    ui.add_space(8.0);
+                    let list = user_labels.into_iter().map(|l| l.clone()).collect();
+                    if let Some(sel) = self.labels_menu(ui, p, list, true) {
+                        new_folder = Some(sel);
+                    }
+                }
+            });
+
+        if let Some(sel) = new_folder {
+            self.folder = sel;
+            self.selected = None;
+            self.selected_id = None;
+            self.settings_open = false;
+            self.needs_refresh = true;
+        }
+    }
+
+    fn nav_row(
+        &self,
+        ui: &mut Ui,
+        p: &Palette,
+        icon: Icon,
+        label: &str,
+        count: u32,
+        selected: bool,
+    ) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new((ui.available_width() - 12.0).max(40.0), 32.0),
+            Sense::click(),
+        );
+        let painter = ui.painter();
+        let round = CornerRadius { nw: 0, sw: 0, ne: 16, se: 16 };
+        if selected {
+            painter.rect_filled(rect, round, p.selected);
+        } else if resp.hovered() {
+            painter.rect_filled(rect, round, p.hover);
+        }
+        let bold = selected || count > 0;
+        let fg = if selected { p.text } else { p.text_dim };
+        let icon = if selected && icon == Icon::Star { Icon::StarFilled } else { icon };
+        icons::draw(painter, icon, Pos2::new(rect.left() + 36.0, rect.center().y), 18.0, fg);
+        draw_text_elided(
+            painter,
+            Pos2::new(rect.left() + 64.0, rect.center().y - 8.0),
+            label,
+            FontId::proportional(14.0),
+            fg,
+            rect.width() - 64.0 - 44.0,
+            bold,
+        );
+        if count > 0 {
+            painter.text(
+                Pos2::new(rect.right() - 14.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                count.to_string(),
+                FontId::proportional(12.5),
+                fg,
+            );
+        }
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    }
+
+
+
+    fn nav_icon_row(
+        &self,
+        ui: &mut Ui,
+        p: &Palette,
+        icon: Icon,
+        count: u32,
+        selected: bool,
+        tooltip: &str,
+    ) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 46.0),
+            Sense::click(),
+        );
+        let hov = ui
+            .ctx()
+            .animate_bool_with_time(ui.scope_id().with(("nav_icon", tooltip, rect.min.y as i32)), resp.hovered(), 0.12);
+        let painter = ui.painter();
+        let pill = Rect::from_center_size(rect.center(), Vec2::new(52.0, 38.0));
+        if selected {
+            painter.rect_filled(pill, CornerRadius::same(19), p.accent_soft);
+        } else if hov > 0.0 {
+            painter.rect_filled(pill, CornerRadius::same(19), hover_with(p.hover, hov));
+        }
+        let fg = if selected { p.accent } else { p.text_dim };
+        icons::draw(painter, icon, rect.center(), 20.0, fg);
+        if count > 0 {
+            let badge = Pos2::new(rect.center().x + 15.0, rect.center().y - 13.0);
+            painter.circle_filled(badge, 7.0, p.accent);
+            painter.text(
+                badge,
+                Align2::CENTER_CENTER,
+                if count > 99 { "99" .to_string() } else { count.to_string() },
+                FontId::proportional(8.0),
+                p.on_accent,
+            );
+        }
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tooltip)
+    }
+
+
+
+    fn ui_list(&mut self, ui: &mut Ui, p: &Palette) {
+        let title = match &self.folder {
+            Selection::Inbox => "Inbox".to_string(),
+            Selection::Starred => "Starred".to_string(),
+            Selection::Sent => "Sent".to_string(),
+            Selection::Drafts => "Drafts".to_string(),
+            Selection::Spam => "Spam".to_string(),
+            Selection::Trash => "Trash".to_string(),
+            Selection::AllMail => "All Mail".to_string(),
+            Selection::Label(id) => self
+                .labels
+                .iter()
+                .find(|l| &l.id == id)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "Label".into()),
+        };
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            if icon_button(ui, p, Icon::Refresh).on_hover_text("Check mail now").clicked() {
+                self.send(Command::Sync { notify: true });
+            }
+            ui.add_space(8.0);
+            let heading = if self.search.trim().is_empty() {
+                title
+            } else {
+                format!("Results for “{}”", self.search.trim())
+            };
+            ui.add(egui::Label::new(RichText::new(heading).size(15.0).strong().color(p.text)).truncate());
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(16.0);
+            let n = self.threads.len();
+            ui.label(RichText::new(format!("{n} conversation{}", if n == 1 { "" } else { "s" }))
+                .size(12.0).color(p.text_faint));
+            ui.add_space(8.0);
+            if ui.selectable_label(self.unread_only, "Unread only").clicked() {
+                self.unread_only = !self.unread_only;
+                self.needs_refresh = true;
+            }
+            for (i, name) in ["Starred", "Has attachment", "Last 7 days"].into_iter().enumerate() {
+                if ui.selectable_label(self.filters[i], name).clicked() {
+                    self.filters[i] = !self.filters[i];
+                    self.needs_refresh = true;
+                }
+            }
+            if ui.selectable_label(self.settings.reading_pane, "Reading pane").clicked() {
+                self.settings.reading_pane = !self.settings.reading_pane;
+                self.settings.save();
+            }
+        });
+        ui.add_space(4.0);
+        divider(ui, p, 0.0);
+
+        let threads = self.threads.clone();
+        let mut action: Option<RowAction> = None;
+        if threads.is_empty() {
+            ui.add_space(66.0);
+            ui.vertical_centered(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(88.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 44.0, p.surface_alt);
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "✉",
+                    FontId::proportional(32.0),
+                    p.text_faint,
+                );
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new(if self.accounts.is_empty() {
+                        "Sign in to start reading your mail"
+                    } else if !self.search.trim().is_empty() {
+                        "No conversations match your search"
+                    } else if self.unread_only {
+                        "No unread conversations here"
+                    } else {
+                        "Nothing here yet"
+                    })
+                    .size(16.0)
+                    .strong()
+                    .color(p.text),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("New mail appears here automatically.")
+                        .size(13.0)
+                        .color(p.text_dim),
+                );
+            });
+            return;
+        }
+
+        ScrollArea::vertical()
+            .id_salt("thread_list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for t in &threads {
+                    let selected = self.selected_id.as_deref() == Some(t.id.as_str());
+                    let mut row_clicked = false;
+                    let mut star_clicked = false;
+                    let mut context_action: Option<RowAction> = None;
+                    ui.horizontal(|ui| {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width().max(80.0), if ui.available_width() < 640.0 { 64.0 } else { 48.0 }),
+                            Sense::click(),
+                        );
+                        let over = ui.rect_contains_pointer(rect);
+                        let painter = ui.painter().clone();
+                        let fill = if selected {
+                            p.selected
+                        } else if over {
+                            p.surface_alt
+                        } else if t.unread {
+                            p.surface
+                        } else {
+                            p.surface_low
+                        };
+                        painter.rect_filled(rect, 0.0, fill);
+                        painter.line_segment(
+                            [rect.left_bottom(), rect.right_bottom()],
+                            Stroke::new(1.0, with_alpha(p.border, 110)),
+                        );
+                        let mid = rect.center().y;
+                        let text_y = mid - 8.0;
+
+                        let star_rect = Rect::from_center_size(Pos2::new(rect.left() + 26.0, mid), Vec2::splat(28.0));
+                        let star_resp = ui.interact(star_rect, ui.scope_id().with(("star", &t.id)), Sense::click());
+                        let (star, col) = if t.starred {
+                            (Icon::StarFilled, p.warning)
+                        } else {
+                            (Icon::Star, if star_resp.hovered() { p.text } else { p.text_faint })
+                        };
+                        icons::draw(&painter, star, star_rect.center(), 17.0, col);
+                        star_clicked = star_resp.clicked();
+
+                        let compact = rect.width() < 640.0;
+                        let top_mid = if compact { mid - 12.0 } else { mid };
+                        let sender = t.sender_display();
+                        let picture = self.accounts.iter()
+                            .find(|a| a.email.eq_ignore_ascii_case(&t.from_email))
+                            .and_then(|a| a.picture.as_deref());
+                        self.avatars.draw(&painter, Pos2::new(rect.left() + 62.0, mid), 16.0, &t.from_email,
+                            picture, &initials_for(&t.from_name, &t.from_email),
+                            theme::avatar_color(&t.from_email, p.dark), self.settings.sender_pictures);
+                        let sender_left = rect.left() + 90.0;
+                        let sender_w = if compact {
+                            (rect.width() - 220.0).max(60.0)
+                        } else {
+                            (rect.width() * 0.2).clamp(110.0, 200.0)
+                        };
+                        draw_text_elided(&painter, Pos2::new(sender_left, top_mid - 8.0), &sender,
+                            FontId::proportional(14.0), p.text, sender_w, t.unread);
+
+                        // Right end: date, or quick actions while hovering.
+                        let right = rect.right() - 16.0;
+                        let limit = if over {
+                            let buttons = [
+                                (Icon::Trash, "Move to trash", RowAction::Trash(t.id.clone())),
+                                (Icon::Archive, "Archive", RowAction::Archive(t.id.clone())),
+                                (
+                                    if t.unread { Icon::MailOpen } else { Icon::Mail },
+                                    if t.unread { "Mark as read" } else { "Mark as unread" },
+                                    RowAction::ToggleRead { thread_id: t.id.clone(), unread: !t.unread },
+                                ),
+                            ];
+                            let mut x = right - 10.0;
+                            for (n, (icon, tip, act)) in buttons.into_iter().enumerate() {
+                                let r = Rect::from_center_size(Pos2::new(x, top_mid), Vec2::splat(30.0));
+                                let b = ui.interact(r, ui.scope_id().with(("quick", n, &t.id)), Sense::click());
+                                if b.hovered() {
+                                    painter.circle_filled(r.center(), 15.0, p.hover);
+                                }
+                                icons::draw(&painter, icon, r.center(), 17.0, p.text_dim);
+                                if b.on_hover_text(tip).clicked() {
+                                    context_action = Some(act);
+                                }
+                                x -= 32.0;
+                            }
+                            x
+                        } else {
+                            let date = painter.layout_no_wrap(
+                                theme::relative_time(t.date),
+                                FontId::proportional(12.0),
+                                if t.unread { p.text } else { p.text_faint },
+                            );
+                            let x = right - date.size().x;
+                            painter.galley(Pos2::new(x, top_mid - date.size().y / 2.0), date, p.text);
+                            if t.has_attachment {
+                                icons::draw(&painter, Icon::Attach, Pos2::new(x - 20.0, top_mid), 15.0, p.text_dim);
+                                x - 36.0
+                            } else {
+                                x - 12.0
+                            }
+                        };
+
+                        let (left, width, line_y) = if compact {
+                            (sender_left, (rect.right() - 16.0 - sender_left).max(20.0), mid + 4.0)
+                        } else {
+                            let left = sender_left + sender_w + 20.0;
+                            (left, (limit - left).max(20.0), text_y)
+                        };
+                        let subject = t.subject.trim();
+                        let subject = if subject.is_empty() { "(no subject)" } else { subject };
+                        let font = FontId::proportional(14.0);
+                        let shown = ellipsize(&painter, subject, font.clone(), width);
+                        let used = painter.layout_no_wrap(shown, font.clone(), p.text).size().x;
+                        draw_text_elided(&painter, Pos2::new(left, line_y), subject, font.clone(), p.text, width, t.unread);
+                        let snippet = t.snippet.replace('\n', " ");
+                        if self.settings.show_snippets && !snippet.trim().is_empty() && width - used > 40.0 {
+                            draw_text_elided(&painter, Pos2::new(left + used + 2.0, line_y),
+                                &format!(" – {}", snippet.trim()), font, p.text_faint, width - used - 2.0, false);
+                        }
+
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let _ = resp.context_menu(|ui| {
+                            if ui.button("Archive").clicked() {
+                                context_action = Some(RowAction::Archive(t.id.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Move to trash").clicked() {
+                                context_action = Some(RowAction::Trash(t.id.clone()));
+                                ui.close();
+                            }
+                            if ui
+                                .button(if t.unread { "Mark as read" } else { "Mark as unread" })
+                                .clicked()
+                            {
+                                context_action = Some(RowAction::ToggleRead {
+                                    thread_id: t.id.clone(),
+                                    unread: !t.unread,
+                                });
+                                ui.close();
+                            }
+                        });
+                        if resp.clicked() && !star_resp.clicked() {
+                            let now = Instant::now();
+                            self.last_click = Some((t.id.clone(), now));
+                            row_clicked = true;
+                        }
+                    });
+                    if star_clicked {
+                        action = Some(RowAction::ToggleStar {
+                            thread_id: t.id.clone(),
+                            starred: !t.starred,
+                        });
+                    } else if let Some(act) = context_action {
+                        action = Some(act);
+                    } else if row_clicked {
+                        action = Some(RowAction::Open(t.id.clone()));
+                    }
+                }
+                ui.add_space(12.0);
+            });
+        if let Some(act) = action {
+            let find = |id: &str, threads: &[ThreadSummary]| -> Option<(String, String)> {
+                threads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| (t.account_id.clone(), t.id.clone()))
+            };
+            match act {
+                RowAction::Open(thread_id) => {
+                    if let Some((account_id, thread_id)) = find(&thread_id, &self.threads) {
+                        self.select_thread(account_id, thread_id);
+                    }
+                }
+                RowAction::ToggleStar { thread_id, starred } => {
+                    if let Some((account_id, _)) = find(&thread_id, &self.threads) {
+                        self.send(Command::ToggleStar { account_id, thread_id, starred });
+                    }
+                }
+                RowAction::ToggleRead { thread_id, unread } => {
+                    if let Some((account_id, _)) = find(&thread_id, &self.threads) {
+                        self.send(Command::MarkRead { account_id, thread_id, unread });
+                    }
+                }
+                RowAction::Archive(thread_id) => {
+                    if let Some((account_id, _)) = find(&thread_id, &self.threads) {
+                        if Some(&thread_id) == self.selected_id.as_ref() {
+                            self.selected = None;
+                            self.selected_id = None;
+                        }
+                        self.send(Command::Archive { account_id, thread_id });
+                    }
+                }
+                RowAction::Trash(thread_id) => {
+                    if let Some((account_id, _)) = find(&thread_id, &self.threads) {
+                        if Some(&thread_id) == self.selected_id.as_ref() {
+                            self.selected = None;
+                            self.selected_id = None;
+                        }
+                        self.send(Command::Trash { account_id, thread_id });
+                    }
+                }
+            }
+            self.needs_refresh = true;
+        }
+    }
+
+    fn ui_reader(&mut self, ui: &mut Ui, p: &Palette, show_back: bool) {
+        ui.add_space(10.0);
+        let Some(detail) = self.selected.clone() else {
+            ui.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+                ui.vertical_centered(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(104.0), Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 52.0, p.surface_alt);
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "✉",
+                        FontId::proportional(40.0),
+                        p.text_faint,
+                    );
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new("Select a conversation")
+                            .size(18.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Choose a message on the left to read it here.")
+                            .size(13.5)
+                            .color(p.text_dim),
+                    );
+                });
+            });
+            return;
+        };
+        let account = self
+            .accounts
+            .iter()
+            .find(|a| a.id == detail.summary.account_id)
+            .cloned();
+        let Some(account) = account else { return };
+
+        // Build actions to run after drawing (cannot borrow self mutably inside closures).
+        let mut action: Option<Box<dyn FnOnce(&mut Self)>> = None;
+
+        // Header actions
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            if show_back && icon_button(ui, p, Icon::Back).on_hover_text("Back to list").clicked() {
+                action = Some(Box::new(|app: &mut Self| {
+                    app.selected = None;
+                    app.selected_id = None;
+                }));
+            }
+            let compact = ui.available_width() < 640.0;
+            let trashed = detail.summary.label_ids.iter().any(|l| l == "TRASH");
+            let is_spam = detail.summary.label_ids.iter().any(|l| l == "SPAM");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(12.0);
+                // Delete
+                let del_label = if trashed { "Delete forever" } else { "Delete" };
+                let del_clicked = if compact {
+                    icon_button(ui, p, Icon::Trash).on_hover_text(del_label).clicked()
+                } else {
+                    tonal_button(ui, p, "×", del_label, p.danger).clicked()
+                };
+                if del_clicked {
+                    let acc = account.id.clone();
+                    let tid = detail.summary.id.clone();
+                    action = Some(Box::new(move |app: &mut Self| {
+                        if trashed {
+                            app.send(Command::DeleteForever { account_id: acc, thread_id: tid });
+                        } else {
+                            app.send(Command::Trash { account_id: acc, thread_id: tid });
+                        }
+                    }));
+                }
+                // Spam
+                let spam_label = if is_spam { "Not spam" } else { "Spam" };
+                let spam_clicked = if compact {
+                    icon_button(ui, p, Icon::Spam).on_hover_text(spam_label).clicked()
+                } else {
+                    tonal_button(ui, p, "⚠", spam_label, p.text_dim).clicked()
+                };
+                if spam_clicked {
+                    let acc = account.id.clone();
+                    let tid = detail.summary.id.clone();
+                    action = Some(Box::new(move |app: &mut Self| {
+                        app.send(Command::Spam { account_id: acc, thread_id: tid, spam: !is_spam });
+                    }));
+                }
+                // Archive
+                let arch_clicked = if compact {
+                    icon_button(ui, p, Icon::Archive).on_hover_text("Archive").clicked()
+                } else {
+                    tonal_button(ui, p, "↓", "Archive", p.text_dim).clicked()
+                };
+                if arch_clicked {
+                    let acc = account.id.clone();
+                    let tid = detail.summary.id.clone();
+                    action = Some(Box::new(move |app: &mut Self| {
+                        app.send(Command::Archive { account_id: acc, thread_id: tid });
+                    }));
+                }
+                let from = lunamail_core::Address::new(account.name.clone(), account.email.clone());
+                if icon_button(ui, p, Icon::Forward).on_hover_text("Forward").clicked() {
+                    let mut d = sync::build_reply_draft(&detail, &from, true);
+                    let acc_id = account.id.clone();
+                    d.account_id = acc_id.clone();
+                    action = Some(Box::new(move |app: &mut Self| {
+                        app.open_compose(d, acc_id);
+                    }));
+                }
+                if icon_button(ui, p, Icon::Reply).on_hover_text("Reply").clicked() {
+                    let mut d = sync::build_reply_draft(&detail, &from, false);
+                    let acc_id = account.id.clone();
+                    d.account_id = acc_id.clone();
+                    action = Some(Box::new(move |app: &mut Self| {
+                        app.open_compose(d, acc_id);
+                    }));
+                }
+                let starred = detail.summary.starred;
+                let star_label = if starred { Icon::StarFilled } else { Icon::Star };
+                if icon_button(ui, p, star_label).on_hover_text("Star").clicked() {
+                    let acc = account.id.clone();
+                    let tid = detail.summary.id.clone();
+                    action = Some(Box::new(move |app: &mut Self| {
+                        app.send(Command::ToggleStar { account_id: acc, thread_id: tid, starred: !starred });
+                    }));
+                }
+                let unread = detail.summary.unread;
+                if icon_button(ui, p, if unread { Icon::MailOpen } else { Icon::Mail })
+                    .on_hover_text(if unread { "Mark as read" } else { "Mark as unread" })
+                    .clicked()
+                {
+                    let acc = account.id.clone();
+                    let tid = detail.summary.id.clone();
+                    action = Some(Box::new(move |app: &mut Self| {
+                        app.send(Command::MarkRead { account_id: acc, thread_id: tid, unread: !unread });
+                    }));
+                }
+            });
+        });
+        ui.add_space(2.0);
+
+        // Label chips + move menu
+        let labels = self.labels.clone();
+        let user_labels: Vec<Label> = labels
+            .into_iter()
+            .filter(|l| l.kind == LabelKind::User && is_visible_label(&l.id, &l.name))
+            .collect();
+        if !user_labels.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.menu_button(
+                    RichText::new("Labels  ▾").size(12.5).color(p.text_dim),
+                    |ui| {
+                        for l in &user_labels {
+                            let has = detail.summary.label_ids.iter().any(|x| x == &l.id);
+                            let text = if has {
+                                format!("✓ {}", l.name)
+                            } else {
+                                format!("   {}", l.name)
+                            };
+                            if ui.button(text).clicked() {
+                                let acc = account.id.clone();
+                                let tid = detail.summary.id.clone();
+                                let label_id = l.id.clone();
+                                action = Some(Box::new(move |app: &mut Self| {
+                                    app.send(Command::ChangeLabel {
+                                        account_id: acc,
+                                        thread_id: tid,
+                                        label_id,
+                                        add: !has,
+                                    });
+                                }));
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+            });
+        }
+        ui.add_space(2.0);
+
+        ScrollArea::vertical()
+            .id_salt("reader_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail = ui.available_width();
+                let outer_pad = if avail < 900.0 { 10.0 } else { 24.0 };
+                let content_w = (avail - outer_pad * 2.0).clamp(280.0, 980.0);
+                let left = ((avail - content_w) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(left);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail.summary.subject.clone())
+                                    .font(FontId::proportional(24.0))
+                                    .strong()
+                                    .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(14.0);
+                        let messages = detail.messages.clone();
+                        for (idx, msg) in messages.iter().enumerate() {
+                            let card_fill = p.surface;
+                            Frame::new()
+                                .fill(card_fill)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin::same(0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    // Header
+                                    Frame::new()
+                                        .inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 12 })
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                let avatar_col =
+                                                    theme::avatar_color(&msg.from.email, p.dark);
+                                                let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                                                let picture = self.accounts.iter()
+                                                    .find(|a| a.email.eq_ignore_ascii_case(&msg.from.email))
+                                                    .and_then(|a| a.picture.as_deref());
+                                                self.avatars.draw(ui.painter(), rect.center(), 18.0, &msg.from.email,
+                                                    picture, &initials_for(&msg.from.name, &msg.from.email),
+                                                    avatar_col, self.settings.sender_pictures);
+                                                ui.add_space(6.0);
+                                                ui.vertical(|ui| {
+                                                    ui.set_max_width((ui.available_width() - 160.0).max(110.0));
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        let name = if msg.from.name.trim().is_empty() { msg.from.email.clone() } else { msg.from.name.clone() };
+                                                        ui.label(RichText::new(name).strong().size(14.0).color(p.text));
+                                                        if !msg.from.name.trim().is_empty() && !msg.from.email.trim().is_empty() {
+                                                            ui.label(RichText::new(format!("<{}>", msg.from.email)).size(12.0).color(p.text_faint));
+                                                        }
+                                                    });
+                                                    let mut to = msg
+                                                        .to
+                                                        .iter()
+                                                        .map(|a| a.label())
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ");
+                                                    if to.trim().is_empty() { to = "me".into(); }
+                                                    if !msg.cc.is_empty() {
+                                                        to.push_str(&format!(
+                                                            "  ·  Cc: {}",
+                                                            msg.cc
+                                                                .iter()
+                                                                .map(|a| a.label())
+                                                                .collect::<Vec<_>>()
+                                                                .join(", ")
+                                                        ));
+                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!("To: {to}"))
+                                                                .size(12.0)
+                                                                .color(p.text_faint),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.label(
+                                                        RichText::new(theme::full_date(msg.date))
+                                                            .size(12.0)
+                                                            .color(p.text_faint),
+                                                    );
+                                                });
+                                            });
+                                        });
+
+                                    let (line, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 1.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(line, 0.0, p.border);
+
+                                    // Message body: Gmail-like readable width/spacing.
+                                    Frame::new()
+                                        .inner_margin(Margin { left: 24, right: 24, top: 18, bottom: 22 })
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            let body_avail = ui.available_width();
+                                            let body_w = body_avail.clamp(260.0, 860.0);
+                                            let body_left = ((body_avail - body_w) * 0.5).max(0.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(body_left);
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(body_w);
+                                                    html_view::render_message(ui, p, msg, &mut self.images);
+                                                });
+                                            });
+                                        });
+
+                                    if msg.attachments.iter().any(|a| !(a.inline && !a.content_id.is_empty())) {
+                                        let (line, _) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), 1.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(line, 0.0, p.border);
+                                        Frame::new()
+                                            .inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 16 })
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                let visible_attachments: Vec<_> = msg.attachments.iter()
+                                                    .filter(|a| !(a.inline && !a.content_id.is_empty()))
+                                                    .collect();
+                                                ui.label(
+                                                    RichText::new(format!("{} attachment{}", visible_attachments.len(), if visible_attachments.len() == 1 { "" } else { "s" }))
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(p.text_dim),
+                                                );
+                                                ui.add_space(8.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                                                    for att in visible_attachments {
+                                                        Frame::new()
+                                                            .fill(p.surface_alt)
+                                                            .stroke(Stroke::new(1.0, p.border))
+                                                            .corner_radius(CornerRadius::same(12))
+                                                            .inner_margin(Margin::symmetric(12, 10))
+                                                            .show(ui, |ui| {
+                                                                ui.set_min_width(180.0);
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(
+                                                                        RichText::new("◆")
+                                                                            .size(12.0)
+                                                                            .color(p.accent),
+                                                                    );
+                                                                    ui.vertical(|ui| {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(&att.filename)
+                                                                                    .size(12.5)
+                                                                                    .color(p.text),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                        ui.label(
+                                                                            RichText::new(theme::human_size(att.size))
+                                                                                .size(11.0)
+                                                                                .color(p.text_faint),
+                                                                        );
+                                                                    });
+                                                                });
+                                                                ui.add_space(6.0);
+                                                                ui.horizontal(|ui| {
+                                                                    let open_btn = egui::Button::new(
+                                                                        RichText::new("Open").size(11.5).color(p.accent),
+                                                                    )
+                                                                    .fill(p.accent_soft)
+                                                                    .corner_radius(CornerRadius::same(10))
+                                                                    .min_size(Vec2::new(0.0, 28.0));
+                                                                    if ui
+                                                                        .add(open_btn)
+                                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                                        .clicked()
+                                                                    {
+                                                                        let acc = account.id.clone();
+                                                                        let mid = att.message_id.clone();
+                                                                        let aid = att.attachment_id.clone();
+                                                                        let fname = att.filename.clone();
+                                                                        action = Some(Box::new(move |app: &mut Self| {
+                                                                            app.next_request += 1;
+                                                                            let request = app.next_request;
+                                                                            app.send(Command::OpenAttachment {
+                                                                                request,
+                                                                                account_id: acc,
+                                                                                message_id: mid,
+                                                                                attachment_id: aid,
+                                                                                filename: fname,
+                                                                            });
+                                                                        }));
+                                                                    }
+                                                                    let save_btn = egui::Button::new(
+                                                                        RichText::new("Save").size(11.5).color(p.text_dim),
+                                                                    )
+                                                                    .fill(p.surface)
+                                                                    .stroke(Stroke::new(1.0, p.border))
+                                                                    .corner_radius(CornerRadius::same(10))
+                                                                    .min_size(Vec2::new(0.0, 28.0));
+                                                                    if ui
+                                                                        .add(save_btn)
+                                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                                        .clicked()
+                                                                    {
+                                                                        let acc = account.id.clone();
+                                                                        let mid = att.message_id.clone();
+                                                                        let aid = att.attachment_id.clone();
+                                                                        let fname = att.filename.clone();
+                                                                        if let Some(path) = rfd::FileDialog::new()
+                                                                            .set_file_name(&fname)
+                                                                            .save_file()
+                                                                        {
+                                                                            let path_str = path.to_string_lossy().to_string();
+                                                                            let fname2 = fname.clone();
+                                                                            action = Some(Box::new(move |app: &mut Self| {
+                                                                                app.next_request += 1;
+                                                                                let request = app.next_request;
+                                                                                app.send(Command::SaveAttachment {
+                                                                                    request,
+                                                                                    account_id: acc,
+                                                                                    message_id: mid,
+                                                                                    attachment_id: aid,
+                                                                                    filename: fname2,
+                                                                                    path: path_str,
+                                                                                });
+                                                                            }));
+                                                                        }
+                                                                    }
+                                                                });
+                                                            });
+                                                    }
+                                                });
+                                            });
+                                    }
+                                });
+                            if idx + 1 < messages.len() {
+                                ui.add_space(14.0);
+                            }
+                        }
+                        ui.add_space(24.0);
+                    });
+                });
+            });
+
+        if let Some(f) = action {
+            f(self);
+        }
+    }
+
+    fn ui_compose_page(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(mut comp) = self.compose.take() else { return };
+        let mut open = true;
+        let mut send_requested = false;
+        let mut save_requested = false;
+        let mut discard_requested = false;
+
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
+        let pad = if avail_w < 560.0 { 0.0 } else { 20.0 };
+        let card_w = (avail_w - pad * 2.0).min(840.0).max(200.0);
+        let card_h = (avail_h - pad * 2.0).max(200.0);
+        ui.add_space(if pad > 0.0 { pad } else { 8.0 });
+        ui.horizontal(|ui| {
+            ui.add_space(((avail_w - card_w) * 0.5).max(0.0));
+            Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(if pad > 0.0 { 24 } else { 0 }))
+                .inner_margin(Margin::same(0))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                    ui.set_width(card_w);
+                    ui.set_height(card_h);
+                    let content_top = ui.cursor().top();
+                    let row = Vec2::new(card_w, 44.0);
+                    let title = if comp.draft.subject.trim().is_empty() {
+                        "New message".to_string()
+                    } else {
+                        comp.draft.subject.chars().take(48).collect()
+                    };
+                    ui.allocate_ui_with_layout(Vec2::new(card_w, 52.0), Layout::right_to_left(Align::Center), |ui| {
+                        ui.set_min_size(Vec2::new(card_w, 52.0));
+                        ui.add_space(14.0);
+                        if icon_button(ui, p, Icon::Close).on_hover_text("Save and close (Esc)").clicked() {
+                            open = false;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add_space(24.0);
+                            ui.label(RichText::new(title).size(17.0).strong().color(p.text));
+                        });
+                    });
+                    divider(ui, p, 0.0);
+                    let contacts = comp.contacts.clone();
+                    let avatars = &mut self.avatars;
+                    let accounts = &self.accounts;
+                    let remote = self.settings.sender_pictures;
+                    let mut field = |ui: &mut Ui, label: &str, hint: &str, value: &mut String, cc: Option<&mut bool>| {
+                        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_size(row);
+                            ui.add_space(24.0);
+                            ui.add_sized(Vec2::new(60.0, 24.0), egui::Label::new(RichText::new(label).size(13.0).color(p.text_dim)));
+                            let reserve = if cc.is_some() { 100.0 } else { 24.0 };
+                            ui.add(TextEdit::singleline(value)
+                                .hint_text(RichText::new(hint).color(p.text_faint))
+                                .frame(Frame::new())
+                                .desired_width((ui.available_width() - reserve).max(80.0))
+                                .font(FontId::proportional(14.5)));
+                            if let Some(show) = cc {
+                                if ui.selectable_label(*show, "Cc/Bcc").clicked() {
+                                    *show = !*show;
+                                }
+                            }
+                        });
+                        let start = value.rfind([',', ';']).map_or(0, |i| i + 1);
+                        let typed = value[start..].trim().to_lowercase();
+                        if label != "Subject" && !typed.is_empty() {
+                            let found = contacts.iter().filter(|(n, e)| {
+                                (n.to_lowercase().contains(&typed) || e.to_lowercase().contains(&typed))
+                                    && e.to_lowercase() != typed
+                            });
+                            for (name, email) in found.take(5) {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(92.0);
+                                    let w = (ui.available_width() - 24.0).max(120.0);
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(r, CornerRadius::same(10), p.hover);
+                                    }
+                                    let picture = accounts.iter()
+                                        .find(|a| a.email.eq_ignore_ascii_case(email))
+                                        .and_then(|a| a.picture.as_deref());
+                                    avatars.draw(ui.painter(), Pos2::new(r.left() + 22.0, r.center().y), 14.0,
+                                        email, picture, &initials_for(name, email),
+                                        theme::avatar_color(email, p.dark), remote);
+                                    let text = if name.trim().is_empty() {
+                                        email.clone()
+                                    } else {
+                                        format!("{name}  <{email}>")
+                                    };
+                                    draw_text_elided(ui.painter(), Pos2::new(r.left() + 46.0, r.center().y - 8.0),
+                                        &text, FontId::proportional(13.5), p.text, w - 54.0, false);
+                                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                        value.truncate(start);
+                                        if start > 0 {
+                                            value.push(' ');
+                                        }
+                                        value.push_str(email);
+                                        value.push_str(", ");
+                                    }
+                                });
+                            }
+                        }
+                        divider(ui, p, 24.0);
+                    };
+                    field(ui, "To", "name@example.com, another@example.com", &mut comp.draft.to, Some(&mut comp.show_cc));
+                    if comp.show_cc {
+                        field(ui, "Cc", "", &mut comp.draft.cc, None);
+                        field(ui, "Bcc", "", &mut comp.draft.bcc, None);
+                    }
+                    field(ui, "Subject", "Add a subject", &mut comp.draft.subject, None);
+                    ui.add_space(8.0);
+
+                    let footer_h = if comp.draft.attachments.is_empty() { 136.0 } else { 180.0 };
+                    let used_h = ui.cursor().top() - content_top;
+                    let body_h = (card_h - used_h - footer_h).max(100.0);
+                    ScrollArea::vertical()
+                        .id_salt("compose_body")
+                        .auto_shrink([false, false])
+                        .max_height(body_h)
+                        .min_scrolled_height(body_h)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(24.0);
+                                ui.add(
+                                    TextEdit::multiline(&mut comp.draft.body)
+                                        .hint_text("Write your message")
+                                        .frame(Frame::new())
+                                        .desired_width((ui.available_width() - 24.0).max(80.0))
+                                        .desired_rows(12)
+                                        .font(FontId::proportional(14.5)),
+                                );
+                            });
+                        });
+
+                    if !comp.draft.attachments.is_empty() {
+                        let mut remove: Option<usize> = None;
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(24.0);
+                            for (i, path) in comp.draft.attachments.iter().enumerate() {
+                                let name = std::path::Path::new(path)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| path.clone());
+                                Frame::new()
+                                    .fill(p.surface_alt)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(10, 5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("◆ {name}"))
+                                                    .size(12.0)
+                                                    .color(p.text),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("✕")
+                                                            .size(11.0)
+                                                            .color(p.text_dim),
+                                                    )
+                                                    .fill(Color32::TRANSPARENT)
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                remove = Some(i);
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                        if let Some(i) = remove {
+                            comp.draft.attachments.remove(i);
+                        }
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        let body = &mut comp.draft.body;
+                        let mut add = None;
+                        if ui.button("• Bullet").clicked() { add = Some("\n• "); }
+                        if ui.button("> Quote").clicked() { add = Some("\n> "); }
+                        ui.menu_button("😊 Emoji", |ui| {
+                            for e in ["😊", "👍", "🙏", "🎉", "😂", "✅"] {
+                                if ui.button(e).clicked() { add = Some(e); ui.close(); }
+                            }
+                        });
+                        if let Some(text) = add { body.push_str(text); }
+                        let words = body.split_whitespace().count();
+                        ui.label(RichText::new(format!("{words} words · Ctrl+Enter sends")).size(12.0).color(p.text_faint));
+                    });
+                    if !egui::Popup::is_any_open(ui.ctx())
+                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        open = false;
+                    }
+                    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
+                        send_requested = true;
+                    }
+
+                    divider(ui, p, 24.0);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        let send_label = if comp.sending { "Sending…" } else { "Send" };
+                        let send = egui::Button::new(
+                            RichText::new(send_label)
+                                .strong()
+                                .size(14.0)
+                                .color(p.on_accent),
+                        )
+                        .fill(p.accent)
+                        .corner_radius(CornerRadius::same(20))
+                        .min_size(Vec2::new(96.0, 38.0));
+                        if ui
+                            .add_enabled(!comp.sending, send)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            send_requested = true;
+                        }
+                        let save = egui::Button::new(
+                            RichText::new("Save draft").size(13.0).color(p.text_dim),
+                        )
+                        .fill(p.surface_alt)
+                        .corner_radius(CornerRadius::same(20))
+                        .min_size(Vec2::new(0.0, 38.0));
+                        if ui
+                            .add_enabled(!comp.sending, save)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            save_requested = true;
+                        }
+                        let discard = egui::Button::new(
+                            RichText::new("Discard").size(13.0).color(p.text_dim),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .frame(false);
+                        if ui
+                            .add_enabled(!comp.sending, discard)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            discard_requested = true;
+                        }
+                        let rest = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(rest, 38.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.add_space(24.0);
+                                let attach = egui::Button::new(
+                                    RichText::new("+  Attach").size(13.0).color(p.text_dim),
+                                )
+                                .fill(p.surface_alt)
+                                .corner_radius(CornerRadius::same(20))
+                                .min_size(Vec2::new(0.0, 38.0));
+                                if ui
+                                    .add(attach)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    comp.show_attach = true;
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(10.0);
+                    });
+                });
+        });
+
+        if comp.show_attach {
+            comp.show_attach = false;
+            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                for f in files {
+                    comp.draft.attachments.push(f.to_string_lossy().to_string());
+                }
+            }
+        }
+
+        // Autosave every 8 seconds when the draft changed.
+        let snapshot = comp.snapshot();
+        if snapshot != comp.saved_snapshot
+            && comp.last_autosave.elapsed() >= Duration::from_secs(8)
+            && !comp.sending
+            && !send_requested
+        {
+            comp.last_autosave = Instant::now();
+            self.send(Command::SaveDraft {
+                request: comp.request,
+                account_id: comp.account_id.clone(),
+                draft: sendable(&comp.draft),
+            });
+            comp.saved_snapshot = snapshot.clone();
+        }
+
+        if send_requested && !comp.sending {
+            let clean = sendable(&comp.draft);
+            let count = |d: &Draft| [&d.to, &d.cc, &d.bcc].map(|f| split_recipients(f).len());
+            let to_ok = !clean.to.is_empty() && count(&clean) == count(&comp.draft);
+            if !to_ok {
+                self.toast("Check the recipient addresses", true);
+            } else {
+                comp.sending = true;
+                self.send(Command::Send {
+                    request: comp.request,
+                    account_id: comp.account_id.clone(),
+                    draft: sendable(&comp.draft),
+                });
+            }
+        }
+        if save_requested && !comp.sending {
+            self.send(Command::SaveDraft {
+                request: comp.request,
+                account_id: comp.account_id.clone(),
+                draft: sendable(&comp.draft),
+            });
+            comp.saved_snapshot = comp.snapshot();
+            comp.last_autosave = Instant::now();
+            self.toast("Saving draft…", false);
+        }
+        if discard_requested
+            || (!open
+                && comp.draft.to.trim().is_empty()
+                && comp.draft.subject.trim().is_empty()
+                && comp.draft.body.trim().is_empty())
+        {
+            if let Some(id) = comp.draft.editing_draft_id.clone() {
+                self.send(Command::DeleteDraft {
+                    account_id: comp.account_id.clone(),
+                    draft_id: id,
+                });
+            }
+            if comp.sending {
+                self.compose = Some(comp);
+            } else {
+                self.toast("Draft discarded", false);
+                self.compose = None;
+            }
+        } else if !open {
+            // Closing the page keeps the draft (autosave on close).
+            if snapshot != comp.saved_snapshot
+                && !comp.draft.to.trim().is_empty()
+                && !comp.sending
+            {
+                self.send(Command::SaveDraft {
+                    request: comp.request,
+                    account_id: comp.account_id.clone(),
+                    draft: sendable(&comp.draft),
+                });
+            }
+            if comp.sending {
+                self.compose = Some(comp);
+            } else {
+                self.toast("Draft saved", false);
+                self.compose = None;
+            }
+        } else {
+            self.compose = Some(comp);
+        }
+    }
+
+    fn ui_settings_page(&mut self, ui: &mut Ui, p: &Palette) {
+        if !self.settings_open {
+            return;
+        }
+        let mut back = false;
+        ScrollArea::vertical()
+            .id_salt("settings_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let page_w = (avail_w - 40.0).min(760.0).max(280.0);
+                let side = ((avail_w - page_w) * 0.5).max(20.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(side);
+                    ui.vertical(|ui| {
+                        ui.set_width(page_w);
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            if icon_button(ui, p, Icon::Back).on_hover_text("Back").clicked() {
+                                back = true;
+                            }
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Settings")
+                                        .font(FontId::proportional(24.0))
+                                        .strong()
+                                        .color(p.text),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Personalise LunaMail and choose how it syncs your mail.",
+                                    )
+                                    .size(12.5)
+                                    .color(p.text_dim),
+                                );
+                            });
+                        });
+                        ui.add_space(16.0);
+
+                        // Appearance
+                        settings_card(ui, p, "Appearance", |ui| {
+                            ui.label(
+                                RichText::new("Theme").size(12.5).color(p.text_dim),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                for (mode, label) in [
+                                    (ThemeMode::System, "System"),
+                                    (ThemeMode::Light, "Light"),
+                                    (ThemeMode::Dark, "Dark"),
+                                ] {
+                                    let active = self.settings.theme == mode;
+                                    let b = egui::Button::new(
+                                        RichText::new(label).size(13.0).color(if active {
+                                            p.on_accent
+                                        } else {
+                                            p.text_dim
+                                        }),
+                                    )
+                                    .fill(if active { p.accent } else { p.surface_alt })
+                                    .corner_radius(CornerRadius::same(18))
+                                    .min_size(Vec2::new(96.0, 34.0));
+                                    if ui
+                                        .add(b)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.settings.theme = mode;
+                                        self.settings.skin = None;
+                                        self.settings.save();
+                                        self.last_theme_key = None;
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("Themes").size(12.5).color(p.text_dim));
+                            ui.horizontal_wrapped(|ui| {
+                                for skin in theme::SKINS {
+                                    let on = self.settings.skin.as_deref() == Some(skin.0);
+                                    if ui.selectable_label(on, skin.0).clicked() {
+                                        self.settings.skin = Some(skin.0.to_string());
+                                        self.settings.save();
+                                        self.last_theme_key = None;
+                                    }
+                                }
+                            });
+                            if ui.checkbox(&mut self.settings.sender_pictures, "Sender logos (sends sender domains to Google)").changed() {
+                                self.settings.save();
+                            }
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("Accent colour")
+                                    .size(12.5)
+                                    .color(p.text_dim),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                for color in [
+                                    [103u8, 80, 164],
+                                    [124, 140, 255],
+                                    [167, 139, 250],
+                                    [56, 130, 210],
+                                    [28, 128, 96],
+                                    [186, 90, 42],
+                                    [190, 70, 120],
+                                ] {
+                                    let c = Color32::from_rgb(color[0], color[1], color[2]);
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                                    let selected = self.settings.accent == color;
+                                    ui.painter().circle_filled(rect.center(), 11.0, c);
+                                    if selected {
+                                        ui.painter().circle_stroke(
+                                            rect.center(),
+                                            14.0,
+                                            Stroke::new(2.0, p.accent),
+                                        );
+                                    }
+                                    if resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.settings.accent = color;
+                                        self.settings.skin = None;
+                                        self.settings.save();
+                                        self.last_theme_key = None;
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(14.0);
+
+                        // Reading
+                        settings_card(ui, p, "Reading", |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.show_snippets,
+                                    "Show message previews in the list",
+                                )
+                                .changed()
+                            {
+                                self.settings.save();
+                                self.needs_refresh = true;
+                            }
+                            if ui
+                                .checkbox(&mut self.settings.glass, "Translucent panels")
+                                .changed()
+                            {
+                                self.settings.save();
+                            }
+                            if ui
+                                .checkbox(&mut self.settings.reading_pane, "Show the reading pane on wide windows")
+                                .changed()
+                            {
+                                self.settings.save();
+                            }
+                        });
+                        ui.add_space(14.0);
+
+                        // Advanced behaviour
+                        settings_card(ui, p, "Advanced", |ui| {
+                            if ui.checkbox(&mut self.settings.start_minimized, "Start minimized to the system tray").changed() {
+                                self.settings.save();
+                            }
+                            let mut collapsed = self.sidebar_collapsed;
+                            if ui.checkbox(&mut collapsed, "Start with the sidebar collapsed").changed() {
+                                self.sidebar_collapsed = collapsed;
+                                self.settings.sidebar_collapsed = collapsed;
+                                self.settings.save();
+                            }
+                            ui.label(RichText::new("Use the sync interval under Mail & notifications to balance freshness and network usage.").size(11.5).color(p.text_faint));
+                        });
+                        ui.add_space(14.0);
+
+                        #[cfg(target_os = "linux")]
+                        {
+                            let mut pick = None;
+                            settings_card(ui, p, "Desktop widgets", |ui| {
+                                for (id, name, next) in [
+                                    ("dms", "DMS bar and desktop widgets", "In DMS Settings, scan for plugins, enable both, then add them"),
+                                    ("gnome", "GNOME top bar extension", "Log out and in, then enable LunaMail in Extensions"),
+                                    ("plasma", "Plasma widget", "Add LunaMail from Add Widgets"),
+                                ] {
+                                    if ui.button(format!("Install {name}")).clicked() {
+                                        pick = Some((id, next));
+                                    }
+                                }
+                            });
+                            if let Some((id, next)) = pick {
+                                match crate::widget::install(id) {
+                                    Ok(()) => self.toast(format!("Installed. {next}."), false),
+                                    Err(e) => self.toast(format!("Install failed: {e}"), true),
+                                }
+                            }
+                            ui.add_space(14.0);
+                        }
+
+                        // Mail & notifications
+                        settings_card(ui, p, "Mail & notifications", |ui| {
+                            if ui.button("Send test notification").clicked() {
+                                match notify::test() {
+                                    Ok(()) => self.toast("Test notification sent".to_string(), false),
+                                    Err(e) => self.toast(format!("Notification failed: {e}"), true),
+                                }
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.notifications,
+                                    "Desktop notifications for new mail",
+                                )
+                                .changed()
+                            {
+                                self.settings.save();
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.close_to_tray,
+                                    "Minimize to the system tray when closing",
+                                )
+                                .changed()
+                            {
+                                self.settings.save();
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.hide_tray,
+                                    "Hide the system tray icon",
+                                )
+                                .changed()
+                            {
+                                self.settings.save();
+                                self.apply_tray_visibility(!self.settings.hide_tray);
+                            }
+                            let autostart_changed = ui
+                                .checkbox(
+                                    &mut self.settings.autostart,
+                                    "Start LunaMail when I sign in",
+                                )
+                                .changed();
+                            if autostart_changed {
+                                let res = crate::autostart::set_enabled(self.settings.autostart);
+                                if !res.ok {
+                                    self.settings.autostart = !self.settings.autostart;
+                                    self.toast(res.message, true);
+                                } else {
+                                    self.toast(res.message, false);
+                                }
+                                self.settings.save();
+                            }
+                            ui.add_space(4.0);
+                            let mut interval = self.settings.sync_interval_secs as f32;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Check mail every")
+                                        .color(p.text_dim)
+                                        .size(13.0),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut interval, 15.0..=600.0)
+                                            .suffix(" s")
+                                            .integer(),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.sync_interval_secs = interval as u64;
+                                    self.settings.save();
+                                    self.send(Command::SetInterval(interval as u64));
+                                }
+                            });
+                        });
+                        ui.add_space(14.0);
+
+                        // Accounts
+                        settings_card(ui, p, "Accounts", |ui| {
+                            let accounts = self.accounts.clone();
+                            let mut remove: Option<Account> = None;
+                            for acc in &accounts {
+                                ui.horizontal(|ui| {
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                                    let col = theme::avatar_color(&acc.email, p.dark);
+                                    ui.painter().circle_filled(r.center(), 12.0, col);
+                                    ui.painter().text(
+                                        r.center(),
+                                        Align2::CENTER_CENTER,
+                                        acc.email
+                                            .chars()
+                                            .next()
+                                            .unwrap_or('?')
+                                            .to_uppercase()
+                                            .to_string(),
+                                        FontId::proportional(11.0),
+                                        Color32::WHITE,
+                                    );
+                                    ui.label(
+                                        RichText::new(&acc.email)
+                                            .size(13.0)
+                                            .color(p.text),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Remove")
+                                                        .size(12.5)
+                                                        .color(p.danger),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .frame(false),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            remove = Some(acc.clone());
+                                        }
+                                    });
+                                });
+                                ui.add_space(2.0);
+                            }
+                            if let Some(acc) = remove {
+                                self.send(Command::RemoveAccount {
+                                    account_id: acc.id.clone(),
+                                });
+                                self.toast(
+                                    format!(
+                                        "Removing {} — its Google access is revoked",
+                                        acc.email
+                                    ),
+                                    false,
+                                );
+                            }
+                            ui.add_space(6.0);
+                            let add = egui::Button::new(
+                                RichText::new("+  Add Google account")
+                                    .size(13.0)
+                                    .color(p.accent),
+                            )
+                            .fill(p.accent_soft)
+                            .corner_radius(CornerRadius::same(18))
+                            .min_size(Vec2::new(0.0, 34.0));
+                            if ui
+                                .add(add)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings_open = false;
+                                self.start_sign_in(None);
+                            }
+                        });
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "LunaMail {} · Gmail API only · GPL-3.0",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(11.5)
+                            .color(p.text_faint),
+                        );
+                        ui.add_space(24.0);
+                    });
+                });
+            });
+        if back {
+            self.settings_open = false;
+        }
+    }
+
+    fn ui_toasts(&mut self, ctx: &Context, p: &Palette) {
+        let now = Instant::now();
+        self.toasts
+            .retain(|t| now.duration_since(t.born) < Duration::from_secs(5));
+        let count = self.toasts.len();
+        for (i, toast) in self.toasts.iter().enumerate() {
+            let age = now.duration_since(toast.born).as_secs_f32();
+            let alpha = if age < 0.2 {
+                age / 0.2
+            } else if age > 4.4 {
+                ((5.0 - age) / 0.6).max(0.0)
+            } else {
+                1.0
+            };
+            let y = -(76.0 + (count - 1 - i) as f32 * 56.0);
+            egui::Area::new(egui::Id::unique(("toast", i)))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, y))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let dot = if toast.error { p.danger } else { p.success };
+                    Frame::new()
+                        .fill(with_alpha(p.surface_alt, (alpha * 250.0) as u8))
+                        .stroke(Stroke::new(1.0, with_alpha(p.border, (alpha * 255.0) as u8)))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .shadow(p.shadow)
+                        .show(ui, |ui| {
+                            ui.set_max_width(430.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("●")
+                                        .size(9.0)
+                                        .color(with_alpha(dot, (alpha * 255.0) as u8)),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&toast.text)
+                                            .size(13.0)
+                                            .color(with_alpha(p.text, (alpha * 255.0) as u8)),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                });
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Small widget helpers
+// ----------------------------------------------------------------------
+
+fn split_recipients(list: &str) -> Vec<&str> {
+    let mut quoted = false;
+    list.split(|c: char| {
+        quoted ^= c == '"';
+        !quoted && (c == ',' || c == ';')
+    })
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect()
+}
+
+/// Gmail rejects a half-typed address, so leave those out of what is uploaded.
+fn sendable(draft: &Draft) -> Draft {
+    let clean = |list: &str| {
+        split_recipients(list)
+            .into_iter()
+            .filter(|item| {
+                let addr = item.rsplit('<').next().unwrap_or(item).trim_end_matches('>').trim();
+                addr.split_once('@').is_some_and(|(user, host)| {
+                    !user.is_empty() && host.contains('.') && !host.ends_with('.') && !addr.contains(' ')
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = draft.clone();
+    out.to = clean(&draft.to);
+    out.cc = clean(&draft.cc);
+    out.bcc = clean(&draft.bcc);
+    out
+}
+
+fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Keeps the low alpha of a hover color and scales it by the animation value.
+fn hover_with(c: Color32, strength: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * strength) as u8)
+}
+
+/// Makes toast text short, single line and free of HTML.
+fn clean_toast_text(text: &str) -> String {
+    let mut s = if text.contains('<') {
+        lunamail_core::mime::html_to_text(text)
+    } else {
+        text.to_string()
+    };
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > 240 {
+        s = s.chars().take(239).collect::<String>().trim_end().to_string() + "…";
+    }
+    if s.is_empty() {
+        s = "Something went wrong".into();
+    }
+    s
+}
+
+fn ellipsize(painter: &egui::Painter, text: &str, font: FontId, max_width: f32) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    let fits = |s: &str| -> bool {
+        painter
+            .layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_width
+    };
+    if fits(text) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+        if fits(&candidate) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+}
+
+fn draw_text_elided(
+    painter: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    bold: bool,
+) {
+    if max_width < 4.0 {
+        return;
+    }
+    let fitted = ellipsize(painter, text, font.clone(), max_width);
+    let galley = painter.layout_no_wrap(fitted, font, color);
+    painter.galley(pos, galley.clone(), color);
+    if bold {
+        // egui has no variable weight here; a half-pixel second pass reads as medium/bold.
+        painter.galley(pos + Vec2::new(0.65, 0.0), galley, color);
+    }
+}
+
+fn parse_hex(s: &str) -> Option<Color32> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() < 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+fn is_visible_label(id: &str, name: &str) -> bool {
+    // Hide Gmail's built-in categories that duplicate folders.
+    let hidden = [
+        "INBOX", "STARRED", "SENT", "DRAFT", "SPAM", "TRASH", "IMPORTANT", "UNREAD", "CHAT",
+        "SNOOZED", "CATEGORY_PERSONAL", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS",
+        "CATEGORY_UPDATES", "CATEGORY_FORUMS",
+    ];
+    !hidden.contains(&id) && !name.starts_with("CATEGORY_")
+}
+
+fn initials_for(name: &str, email: &str) -> String {
+    let base = if name.trim().is_empty() { email } else { name };
+    let mut out = String::new();
+    for word in base.split(|c: char| c.is_whitespace() || c == '.' || c == '@' || c == '_') {
+        if let Some(c) = word.chars().next() {
+            if c.is_alphanumeric() {
+                out.extend(c.to_uppercase());
+            }
+        }
+        if out.chars().count() >= 2 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "?".into()
+    } else {
+        out
+    }
+}
+
+fn draw_search_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let c = center + Vec2::new(-1.5, -1.5);
+    painter.circle_stroke(c, 5.0, Stroke::new(1.6, color));
+    painter.line_segment(
+        [c + Vec2::new(3.6, 3.6), c + Vec2::new(7.0, 7.0)],
+        Stroke::new(1.8, color),
+    );
+}
+
+fn google_button(ui: &mut Ui, p: &Palette) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new("Continue with Google")
+            .strong()
+            .size(15.0)
+            .color(p.on_accent),
+    )
+    .fill(p.accent)
+    .corner_radius(CornerRadius::same(24))
+    .min_size(Vec2::new(300.0, 48.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    let hov = ui.ctx().animate_bool_with_time(
+        ui.scope_id()
+            .with(("icon", icon as u8, rect.min.x as i32, rect.min.y as i32)),
+        resp.hovered(),
+        0.12,
+    );
+    let painter = ui.painter();
+    if hov > 0.0 {
+        painter.circle_filled(
+            rect.center(),
+            17.0,
+            hover_with(p.hover, hov),
+        );
+    }
+    icons::draw(painter, icon, rect.center(), 18.0, p.text_dim);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Material tonal pill button (icon + label).
+fn tonal_button(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, color: Color32) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(format!("{glyph}  {label}"))
+            .size(12.5)
+            .color(color),
+    )
+    .fill(p.surface_alt)
+    .corner_radius(CornerRadius::same(19))
+    .min_size(Vec2::new(0.0, 34.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn divider(ui: &mut Ui, p: &Palette, inset: f32) {
+    ui.horizontal(|ui| {
+        ui.add_space(inset);
+        let (line, _) = ui.allocate_exact_size(
+            Vec2::new((ui.available_width() - inset).max(10.0), 1.0),
+            Sense::hover(),
+        );
+        ui.painter().rect_filled(line, 0.0, p.border);
+    });
+}
+
+fn settings_card(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(20))
+        .inner_margin(Margin::same(20))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(14.0).strong().color(p.accent));
+            ui.add_space(8.0);
+            add(ui);
+        });
+}
+
+impl eframe::App for LunaApp {
+    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+        // Faster wheel and touchpad scrolling; Ctrl+scroll zoom is left alone.
+        for event in &mut input.events {
+            if let egui::Event::MouseWheel { delta, modifiers, .. } = event {
+                if !modifiers.command {
+                    *delta *= 3.0;
+                }
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.start_hidden {
+            self.start_hidden = false;
+            self.hidden = true;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+        }
+        let p = self.palette_for(&ctx);
+        let key = (p.dark, self.settings.accent);
+        if self.last_theme_key != Some(key) {
+            theme::apply(&ctx, &p);
+            self.last_theme_key = Some(key);
+        }
+        // Paint the full-window backdrop before panels.
+        let screen = ui.max_rect();
+        theme::paint_backdrop(&ui.painter().clone(), screen, &p);
+
+        // Close button -> minimize to tray (unless the user chose Quit in the tray).
+        // Only intercept the window close when a tray icon was actually
+        // registered. On Wayland/Hyprland a StatusNotifier host may be absent;
+        // hiding the window in that case leaves the app running invisibly.
+        // Hyprland users commonly close windows with the compositor's close
+        // binding. Do not turn that request into a hidden background process:
+        // keep close-to-tray available on desktop environments where it is
+        // explicitly enabled, but always honour close requests under Hyprland.
+        let running_under_hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.settings.close_to_tray
+            && self.tray.is_some()
+            && !running_under_hyprland
+            && !self.quitting
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.hidden = true;
+        }
+        if self.hidden {
+            // Keep processing sync events and tray actions while hidden in the tray.
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+        }
+
+        self.handle_events(&ctx);
+        self.handle_tray_actions(&ctx);
+        self.handle_widget_commands(&ctx);
+        self.images.poll(&ctx);
+
+        // Keyboard shortcuts
+        let (new_mail, focus_search) = ctx.input(|i| (
+            i.modifiers.command && i.key_pressed(egui::Key::N),
+            i.modifiers.command && i.key_pressed(egui::Key::F),
+        ));
+        // Single-key shortcuts only apply while nothing has keyboard focus.
+        let idle = self.compose.is_none() && !self.settings_open && !self.accounts.is_empty()
+            && !egui::Popup::is_any_open(&ctx) && ctx.memory(|m| m.focused().is_none());
+        let key = |k| idle && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        let compose_key = key(egui::Key::C);
+        let slash = key(egui::Key::Slash);
+        let unread = key(egui::Key::U);
+        let refresh = key(egui::Key::R);
+        let step: isize = if key(egui::Key::J) { 1 } else if key(egui::Key::K) { -1 } else { 0 };
+        if (new_mail || compose_key) && self.compose.is_none() && !self.accounts.is_empty() {
+            if let Some(acc) = self.active_account().map(|a| a.id.clone()) {
+                self.settings_open = false;
+                self.open_compose(Draft::default(), acc);
+            }
+        }
+        if focus_search || slash {
+            self.focus_search = true;
+        }
+        if unread {
+            self.unread_only = !self.unread_only;
+            self.needs_refresh = true;
+        }
+        if refresh {
+            self.send(Command::Sync { notify: true });
+        }
+        if step != 0 && !self.threads.is_empty() {
+            let current = self.threads.iter().position(|t| Some(&t.id) == self.selected_id.as_ref());
+            let next = current.map_or(0, |i| i.saturating_add_signed(step).min(self.threads.len() - 1));
+            let (account, id) = (self.threads[next].account_id.clone(), self.threads[next].id.clone());
+            self.select_thread(account, id);
+        }
+        // Esc: close popup, then settings, compose, open mail, search.
+        if !egui::Popup::is_any_open(&ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.settings_open {
+                self.settings_open = false;
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            } else if self.compose.is_none() {
+                if self.selected_id.is_some() {
+                    self.selected = None;
+                    self.selected_id = None;
+                } else if !self.search.is_empty() {
+                    self.search.clear();
+                    self.needs_refresh = true;
+                }
+            }
+        }
+
+        if self.needs_refresh {
+            self.needs_refresh = false;
+            self.reload();
+        }
+
+        if !self.accounts.is_empty() {
+            // Reload lists when the search text changes.
+            let current_search = self.search.trim().to_string();
+            if current_search != self.last_search {
+                self.last_search = current_search;
+                self.needs_refresh = true;
+            }
+        }
+
+        if self.accounts.is_empty() {
+            Frame::new().fill(Color32::TRANSPARENT).show(ui, |ui| {
+                self.ui_login(ui, &p);
+            });
+        } else {
+            let collapsed = self.sidebar_collapsed;
+            Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(Margin::ZERO)
+                .show(ui, |ui| {
+                    egui::Panel::top("lunamail_topbar")
+                        .exact_size(60.0)
+                        .frame(Frame::new().fill(p.bg))
+                        .show(ui, |ui| {
+                            self.ui_topbar(ui, &p);
+                        });
+
+                    let target = if collapsed {
+                        SIDEBAR_COLLAPSED
+                    } else {
+                        SIDEBAR_EXPANDED
+                    };
+                    let side_w = ctx.animate_value_with_time(
+                        egui::Id::unique("lunamail_sidebar_width"),
+                        target,
+                        0.16,
+                    );
+                    egui::Panel::left("lunamail_sidebar")
+                        .exact_size(side_w)
+                        .resizable(false)
+                        .frame(
+                            Frame::new()
+                                .fill(if self.settings.glass {
+                                    p.surface_glass
+                                } else {
+                                    p.sidebar
+                                })
+                                .inner_margin(Margin::ZERO),
+                        )
+                        .show(ui, |ui| {
+                            self.ui_sidebar(ui, &p, collapsed);
+                        });
+
+                    egui::CentralPanel::default()
+                        .frame(Frame::new().fill(p.bg).inner_margin(Margin::ZERO))
+                        .show(ui, |ui| {
+                            if self.settings_open {
+                                self.ui_settings_page(ui, &p);
+                            } else if self.compose.is_some() {
+                                self.ui_compose_page(ui, &p);
+                            } else if self.settings.reading_pane && ui.available_width() > 760.0 {
+                                egui::Panel::left("lunamail_list_pane")
+                                    .resizable(true)
+                                    .default_size(420.0)
+                                    .size_range(320.0..=600.0)
+                                    .frame(Frame::new().fill(p.bg))
+                                    .show(ui, |ui| self.ui_list(ui, &p));
+                                egui::CentralPanel::default()
+                                    .frame(Frame::new().fill(p.bg))
+                                    .show(ui, |ui| {
+                                        if self.selected.is_some() {
+                                            self.ui_reader(ui, &p, false);
+                                        } else {
+                                            ui.centered_and_justified(|ui| {
+                                                ui.label(RichText::new("Select a conversation to read").color(p.text_faint));
+                                            });
+                                        }
+                                    });
+                            } else if self.selected.is_some() {
+                                self.ui_reader(ui, &p, true);
+                            } else {
+                                self.ui_list(ui, &p);
+                            }
+                        });
+                });
+
+            if self.loading_thread {
+                // Small overlay spinner near the top of the reader.
+                egui::Area::new(egui::Id::unique("reader_spinner"))
+                    .fixed_pos(Pos2::new(screen.right() - 48.0, screen.top() + 78.0))
+                    .order(egui::Order::Foreground)
+                    .show(&ctx, |ui| {
+                        ui.add(egui::Spinner::new().size(18.0).color(p.accent));
+                    });
+            }
+        }
+
+        self.ui_toasts(&ctx, &p);
+
+        // `--screenshot <path>`: render a few frames, save the framebuffer and exit.
+        // Used for automated visual checks; has no effect in normal use.
+        if let Some(path) = &self.screenshot_path {
+            self.frame_count += 1;
+            if self.frame_count == 12 {
+                let path = path.clone();
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(
+                    egui::ScreenshotCallback::new(
+                        move |image: std::sync::Arc<egui::ColorImage>| {
+                            let [w, h] = image.resolution();
+                            let rgba = image.as_raw().to_vec();
+                            if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
+                                let _ = buf.save(&path);
+                            }
+                            std::process::exit(0);
+                        },
+                    ),
+                ));
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.settings.save();
+    }
+}

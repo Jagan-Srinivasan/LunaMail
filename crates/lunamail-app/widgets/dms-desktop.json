@@ -1,0 +1,1 @@
+{"id":"lunamailDesktop","name":"LunaMail Desktop","description":"New mail from LunaMail","version":"1.0.0","author":"LunaMail","icon":"mail","type":"desktop","capabilities":["desktop-widget"],"component":"./Desktop.qml","permissions":["process"]}

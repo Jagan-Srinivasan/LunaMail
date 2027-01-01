@@ -1,0 +1,1 @@
+{"id":"lunamailBar","name":"LunaMail Bar","description":"New mail from LunaMail","version":"1.0.0","author":"LunaMail","icon":"mail","type":"widget","capabilities":["dankbar-widget"],"component":"./Bar.qml","permissions":["process"]}

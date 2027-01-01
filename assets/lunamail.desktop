@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LunaMail
+GenericName=Email Client
+Comment=Lightweight Gmail desktop client
+Exec=lunamail %U
+Icon=lunamail
+Terminal=false
+Categories=Network;Email;
+Keywords=email;gmail;mail;inbox;
+StartupNotify=true
+StartupWMClass=lunamail

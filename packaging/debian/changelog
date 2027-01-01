@@ -1,0 +1,6 @@
+lunamail (0.1.0) stable; urgency=medium
+
+  * Initial LunaMail release: Rust + egui Gmail client, Google sign-in,
+    Gmail API sync, system tray and notifications.
+
+ -- LunaMail contributors <lunamail@example.invalid>  Fri, 01 Jan 2027 12:00:00 +0000

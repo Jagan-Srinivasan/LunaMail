@@ -1,0 +1,17 @@
+LunaMail Linux tray and Hyprland close fixes
+
+- Linux StatusNotifierItem now publishes the embedded pixmap without relying on
+  an uninstalled "lunamail" icon-theme name.
+- Close-to-tray defaults to off for new installations.
+- Under Hyprland, normal window close requests are always honoured, even if an
+  older settings.json has close_to_tray=true.
+
+Build:
+  cargo build --release --locked -p lunamail
+
+Install/run:
+  cargo run --release -p lunamail
+
+If your Hyprland binding is `bind = SUPER, Q, killactive`, note that killactive
+may terminate the process directly and cannot be intercepted by an application.
+Use `hyprctl dispatch closewindow` if you want a graceful window close request.

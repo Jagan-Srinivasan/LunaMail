@@ -1,0 +1,42 @@
+# Install, update and uninstall LunaMail on Linux from source.
+#   make install        build and install to $(PREFIX) (default /usr/local)
+#   make install USER=1 install to ~/.local instead (no sudo needed)
+#   make uninstall
+
+PREFIX ?= /usr/local
+DESTDIR ?=
+APP_ID = lunamail
+VERSION = 0.1.0
+
+ifeq ($(USER),1)
+PREFIX := $(HOME)/.local
+endif
+
+.PHONY: build test install uninstall deb
+
+build:
+	cargo build --release --locked -p lunamail
+
+test:
+	cargo test --workspace
+
+install: build
+	install -Dm0755 target/release/lunamail "$(DESTDIR)$(PREFIX)/bin/lunamail"
+	install -Dm0644 assets/lunamail.desktop "$(DESTDIR)$(PREFIX)/share/applications/lunamail.desktop"
+	for size in 32 64 128 256 512; do \
+		install -Dm0644 "assets/lunamail-$$size.png" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps/lunamail.png"; \
+	done
+	install -Dm0644 LICENSE.md "$(DESTDIR)$(PREFIX)/share/doc/lunamail/LICENSE.md"
+	@echo "Installed LunaMail to $(DESTDIR)$(PREFIX). Run: lunamail"
+
+uninstall:
+	rm -f "$(DESTDIR)$(PREFIX)/bin/lunamail"
+	rm -f "$(DESTDIR)$(PREFIX)/share/applications/lunamail.desktop"
+	for size in 32 64 128 256 512; do \
+		rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps/lunamail.png"; \
+	done
+	rm -f "$(DESTDIR)$(PREFIX)/share/doc/lunamail/LICENSE.md"
+	@echo "Removed LunaMail binaries. Your local mail cache and settings were kept."
+
+deb:
+	packaging/debian/build-deb.sh $(VERSION)
