@@ -33,7 +33,7 @@ jobs:
       - name: Build Linux packages
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          packaging/debian/build-deb.sh "$VERSION"
+          bash packaging/debian/build-deb.sh "$VERSION"
           mkdir -p dist/portable
           cp target/release/lunamail dist/portable/
           cp LICENSE.md dist/portable/

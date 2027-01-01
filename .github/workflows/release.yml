@@ -36,7 +36,7 @@ jobs:
       - name: Build .deb and portable tarball
         run: |
           VERSION="${{ steps.version.outputs.version }}"
-          packaging/debian/build-deb.sh "$VERSION"
+          bash packaging/debian/build-deb.sh "$VERSION"
           mkdir -p dist/portable
           cp target/release/lunamail dist/portable/
           cp LICENSE.md dist/portable/
