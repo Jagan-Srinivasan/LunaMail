@@ -2366,12 +2366,13 @@ impl LunaApp {
             return;
         }
 
+        let row_h = if ui.available_width() < 640.0 { 64.0 } else { 48.0 };
         ScrollArea::vertical()
             .id_salt("thread_list")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_rows(ui, row_h, threads.len(), |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for t in &threads {
+                for t in &threads[range] {
                     let selected = self.selected_id.as_deref() == Some(t.id.as_str());
                     let checked = self.checked.contains(&t.id);
                     let mut row_clicked = false;
@@ -2380,7 +2381,7 @@ impl LunaApp {
                     let mut context_action: Option<RowAction> = None;
                     ui.horizontal(|ui| {
                         let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width().max(80.0), if ui.available_width() < 640.0 { 64.0 } else { 48.0 }),
+                            Vec2::new(ui.available_width().max(80.0), row_h),
                             Sense::click(),
                         );
                         let over = ui.rect_contains_pointer(rect);
@@ -2561,7 +2562,6 @@ impl LunaApp {
                         action = Some(RowAction::Open(t.id.clone()));
                     }
                 }
-                ui.add_space(12.0);
             });
         if let Some(act) = action {
             let find = |id: &str, threads: &[ThreadSummary]| -> Option<(String, String)> {
@@ -4826,17 +4826,6 @@ fn settings_card(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui
 }
 
 impl eframe::App for LunaApp {
-    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
-        // Faster wheel and touchpad scrolling; Ctrl+scroll zoom is left alone.
-        for event in &mut input.events {
-            if let egui::Event::MouseWheel { delta, modifiers, .. } = event {
-                if !modifiers.command {
-                    *delta *= 3.0;
-                }
-            }
-        }
-    }
-
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.start_hidden {
