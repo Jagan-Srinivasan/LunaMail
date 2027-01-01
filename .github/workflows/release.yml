@@ -1,151 +1,475 @@
-name: Release
+name: Packages and Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-linux:
+  arch:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libclang-dev dpkg-dev
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
       - name: Read version
         id: version
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Build release binary
-        run: cargo build --release --locked -p lunamail
-
-      - name: Build .deb and portable tarball
+      - name: Build, test and validate Arch package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          bash packaging/debian/build-deb.sh "$VERSION"
-          mkdir -p dist/portable
-          cp target/release/lunamail dist/portable/
-          cp LICENSE.md dist/portable/
-          cp assets/lunamail.desktop dist/portable/
-          tar -czf "dist/lunamail-${VERSION}-linux-x86_64.tar.gz" -C dist/portable .
-          rm -rf dist/portable
-          (cd dist && sha256sum \
-            "lunamail_${VERSION}_amd64.deb" \
-            "lunamail-${VERSION}-linux-x86_64.tar.gz" \
-            > "lunamail-${VERSION}-linux-x86_64.sha256")
-          ls -l dist
-
-      - name: Upload Linux packages
+          set -o pipefail
+          mkdir -p dist logs
+          git archive --format=tar.gz --prefix="LunaMail-${VERSION}/" -o "$PWD/dist/LunaMail-${VERSION}.tar.gz" HEAD
+          docker run --rm -v "$PWD:/work" -w /work -e VERSION="$VERSION" \
+            archlinux:latest bash /work/packaging/ci/arch.sh 2>&1 | tee logs/arch.log
+      - name: Upload Arch package
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: linux-packages
-          path: dist/*
-          if-no-files-found: error
+          name: arch-packages
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: ignore
+      - name: Upload Arch logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-arch
+          path: logs/
+          if-no-files-found: ignore
 
-  build-windows:
-    runs-on: windows-latest
+  ubuntu:
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install LLVM and Inno Setup
-        run: choco install llvm innosetup -y --no-progress
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
       - name: Read version
         id: version
-        shell: pwsh
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Build release binary
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Install build and validation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config dpkg-dev desktop-file-utils \
+            libgl1 libegl1 libx11-6 libwayland-client0 libxkbcommon0 \
+            xvfb libgl1-mesa-dri
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
         env:
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
-        run: cargo build --release --locked -p lunamail
-
-      - name: Build portable exe and zip
-        shell: pwsh
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $version = "${{ steps.version.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist\portable | Out-Null
-          Copy-Item target\release\lunamail.exe dist\portable\
-          Copy-Item LICENSE.md dist\portable\
-          Copy-Item assets\lunamail-256.png dist\portable\
-          Compress-Archive -Path dist\portable\* -DestinationPath "dist\lunamail-$version-windows-x64-portable.zip" -Force
-          Remove-Item -Recurse -Force dist\portable
-          Copy-Item target\release\lunamail.exe "dist\lunamail-$version-windows-x64-portable.exe"
-
-      - name: Build Windows installer
-        shell: pwsh
+          set -o pipefail
+          mkdir -p dist logs
+          cargo test --workspace --locked 2>&1 | tee logs/ubuntu-tests.log
+      - name: Build Ubuntu .deb and portable tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $version = "${{ steps.version.outputs.version }}"
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "packaging\windows\lunamail.iss"
-          Get-ChildItem dist
-
-      - name: Write checksums
-        shell: pwsh
+          set -euo pipefail
+          bash packaging/debian/build-deb.sh "$VERSION" 2>&1 | tee logs/ubuntu-build.log
+          mkdir -p dist/portable
+          cp target/release/lunamail dist/portable/
+          cp LICENSE.md assets/lunamail.desktop assets/lunamail-256.png dist/portable/
+          tar -czf "dist/lunamail-${VERSION}-linux-x86_64.tar.gz" -C dist/portable .
+          rm -rf dist/portable
+      - name: Validate Ubuntu .deb (install, ldd, desktop, uninstall)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $version = "${{ steps.version.outputs.version }}"
-          $files = @(
-            "dist\lunamail-$version-windows-x64-portable.exe",
-            "dist\lunamail-$version-windows-x64-portable.zip",
-            "dist\lunamail-$version-setup.exe"
-          )
-          $lines = foreach ($f in $files) {
-            $hash = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower()
-            "$hash  $(Split-Path $f -Leaf)"
-          }
-          $lines | Set-Content -Encoding ascii "dist\lunamail-$version-windows-x64.sha256"
-          Get-ChildItem dist
-
-      - name: Upload Windows packages
+          set -o pipefail
+          sudo bash packaging/ci/validate-deb.sh "$PWD/dist/lunamail_${VERSION}_amd64.deb" "$VERSION" \
+            2>&1 | tee logs/ubuntu-validate.log
+      - name: Headless GUI startup smoke test (diagnostic)
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -o pipefail
+          sudo apt-get install -y "./dist/lunamail_${VERSION}_amd64.deb"
+          timeout 40s xvfb-run -a -s "-screen 0 1280x800x24" \
+            env LIBGL_ALWAYS_SOFTWARE=1 XDG_DATA_HOME=/tmp/lm-data XDG_CONFIG_HOME=/tmp/lm-config \
+            lunamail --screenshot "$PWD/logs/lunamail-smoke.png" 2>&1 | tee logs/ubuntu-startup.log
+          test -s logs/lunamail-smoke.png
+          sudo apt-get remove -y lunamail
+      - name: Rename Ubuntu package for release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mv "dist/lunamail_${VERSION}_amd64.deb" "dist/lunamail-${VERSION}-ubuntu-22.04-amd64.deb"
+          ls -l dist
+      - name: Upload Ubuntu packages
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-packages
-          path: dist/*
-          if-no-files-found: error
+          name: ubuntu-packages
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+          if-no-files-found: ignore
+      - name: Upload Ubuntu logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-ubuntu
+          path: logs/
+          if-no-files-found: ignore
 
-  release:
-    needs: [build-linux, build-windows]
+  debian:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Build, test and validate Debian 12 package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -o pipefail
+          mkdir -p dist logs
+          docker run --rm -v "$PWD:/work" -w /work -e VERSION="$VERSION" \
+            rust:bookworm bash /work/packaging/ci/debian.sh 2>&1 | tee logs/debian.log
+          mv "dist/lunamail_${VERSION}_amd64.deb" "dist/lunamail-${VERSION}-debian-12-amd64.deb"
+      - name: Upload Debian package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-packages
+          path: dist/*.deb
+          if-no-files-found: ignore
+      - name: Upload Debian logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-debian
+          path: logs/
+          if-no-files-found: ignore
 
-      - name: Download all packages
+  anduinos:
+    needs: ubuntu
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # AnduinOS 1.0/1.1 are based on Ubuntu 22.04; AnduinOS 2.0 is based on Ubuntu 26.04.
+          - image: ubuntu:22.04
+            label: ubuntu-22.04
+          - image: ubuntu:26.04
+            label: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-packages
+          path: dist
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Validate Ubuntu-built .deb on ${{ matrix.label }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          docker run --rm -v "$PWD:/work:ro" -w /work -e VERSION="$VERSION" \
+            -e DEB="/work/dist/lunamail-${VERSION}-ubuntu-22.04-amd64.deb" \
+            "${{ matrix.image }}" bash -c \
+            'bash /work/packaging/ci/validate-deb.sh "$DEB" "$VERSION"' 2>&1 \
+            | tee "logs/compat-${{ matrix.label }}.log"
+      - name: Upload compatibility logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-anduinos-${{ matrix.label }}
+          path: logs/
+          if-no-files-found: ignore
+
+  fedora:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Build, test and validate Fedora RPM
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -o pipefail
+          mkdir -p dist logs
+          git archive --format=tar.gz --prefix="LunaMail-${VERSION}/" -o "$PWD/dist/LunaMail-${VERSION}.tar.gz" HEAD
+          docker run --rm -v "$PWD:/work" -w /work -e VERSION="$VERSION" \
+            fedora:latest bash /work/packaging/ci/fedora.sh 2>&1 | tee logs/fedora.log
+      - name: Upload Fedora package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fedora-packages
+          path: dist/*.rpm
+          if-no-files-found: ignore
+      - name: Upload Fedora logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-fedora
+          path: logs/
+          if-no-files-found: ignore
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        id: version
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Run tests
+        run: |
+          New-Item -ItemType Directory -Force -Path dist,logs | Out-Null
+          cargo test --workspace --locked 2>&1 | Tee-Object -FilePath logs\windows-tests.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build release binary with static C runtime
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --locked -p lunamail 2>&1 | Tee-Object -FilePath logs\windows-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build portable ZIP, portable EXE and installer
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $version = "$env:VERSION"
+          New-Item -ItemType Directory -Force -Path dist\portable | Out-Null
+          Copy-Item target\release\lunamail.exe dist\portable\
+          Copy-Item LICENSE.md dist\portable\
+          Copy-Item README.md dist\portable\
+          Copy-Item assets\lunamail-256.png dist\portable\
+          Copy-Item assets\lunamail.ico dist\portable\
+          Compress-Archive -Path dist\portable\* -DestinationPath "dist\lunamail-$version-windows-x64-portable.zip" -Force
+          Remove-Item -Recurse -Force dist\portable
+          Copy-Item target\release\lunamail.exe "dist\lunamail-$version-windows-x64-portable.exe"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "packaging\windows\lunamail.iss" 2>&1 | Tee-Object -FilePath logs\windows-installer.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item "dist\lunamail-$version-setup.exe" "dist\lunamail-$version-windows-x64-setup.exe" -Force
+      - name: Validate Windows installer and portable ZIP
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType File -Force -Path logs\windows-validate.log | Out-Null
+          function Log([string]$m) { $m | Tee-Object -FilePath logs\windows-validate.log -Append }
+          $version = "$env:VERSION"
+          $exe = "dist\lunamail-$version-windows-x64-portable.exe"
+          $zip = "dist\lunamail-$version-windows-x64-portable.zip"
+          $setup = "dist\lunamail-$version-windows-x64-setup.exe"
+
+          # PE architecture check (x64 machine type 0x8664).
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x8664) { throw ("Not an x64 PE binary: 0x{0:X4}" -f $machine) }
+          Log ("PE machine type: 0x{0:X4}" -f $machine)
+
+          # CLI check.
+          $p = Start-Process -FilePath (Resolve-Path $exe) -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Portable --version exited with $($p.ExitCode)" }
+          Log "Portable --version exit code: $($p.ExitCode)"
+
+          # Portable ZIP contents and integrity.
+          $zipDir = Join-Path $env:TEMP "lm-zip"
+          if (Test-Path $zipDir) { Remove-Item -Recurse -Force $zipDir }
+          Expand-Archive -Path $zip -DestinationPath $zipDir -Force
+          foreach ($f in @("lunamail.exe", "LICENSE.md", "README.md", "lunamail-256.png", "lunamail.ico")) {
+            if (-not (Test-Path (Join-Path $zipDir $f))) { throw "ZIP is missing $f" }
+          }
+          if ((Get-FileHash (Join-Path $zipDir "lunamail.exe")).Hash -ne (Get-FileHash "target\release\lunamail.exe").Hash) {
+            throw "ZIP executable differs from the built executable"
+          }
+          Log "Portable ZIP contents and hash verified"
+
+          # Installer metadata.
+          $vi = (Get-Item $setup).VersionInfo
+          if ($vi.ProductName -ne 'LunaMail') { throw "Installer ProductName is '$($vi.ProductName)'" }
+          if (-not $vi.ProductVersion.StartsWith($version)) { throw "Installer ProductVersion is '$($vi.ProductVersion)'" }
+          Log "Installer metadata: $($vi.ProductName) $($vi.ProductVersion)"
+
+          # Silent install and installed program check.
+          $dir = Join-Path $env:TEMP "LunaMailInstall"
+          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          $ip = Start-Process -FilePath (Resolve-Path $setup) -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$dir" -Wait -PassThru
+          if ($ip.ExitCode -ne 0) { throw "Installer exited with $($ip.ExitCode)" }
+          if (-not (Test-Path (Join-Path $dir "lunamail.exe"))) { throw "Installed executable missing" }
+          if (-not (Test-Path (Join-Path $dir "unins000.exe"))) { throw "Uninstaller missing" }
+          $p2 = Start-Process -FilePath (Join-Path $dir "lunamail.exe") -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 0) { throw "Installed --version exited with $($p2.ExitCode)" }
+          Log "Silent install and installed binary check passed"
+
+          # Uninstall must remove application files and keep user data.
+          $userData = Join-Path $env:APPDATA "lunamail"
+          New-Item -ItemType Directory -Force -Path $userData | Out-Null
+          "keep" | Set-Content (Join-Path $userData "keep.txt")
+          $up = Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($up.ExitCode -ne 0) { throw "Uninstaller exited with $($up.ExitCode)" }
+          # Inno Setup may finish uninstalling asynchronously after the launcher exits.
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path (Join-Path $dir "lunamail.exe")) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path (Join-Path $dir "lunamail.exe")) { throw "Uninstall left lunamail.exe in place" }
+          if (-not (Test-Path (Join-Path $userData "keep.txt"))) { throw "Uninstall removed user data" }
+          Log "Uninstall check passed; user data preserved"
+          Log "Windows validation passed"
+      - name: Upload Windows packages
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: ignore
+      - name: Upload Windows logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-windows
+          path: logs/
+          if-no-files-found: ignore
+
+  release:
+    needs: [arch, ubuntu, debian, anduinos, fedora, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download validated packages
         uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: "*-packages"
           merge-multiple: true
+      - name: Generate SHA256SUMS and release manifest
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          cd dist
+          find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name release-manifest.json -printf '%f\n' \
+            | sort | xargs -r sha256sum > SHA256SUMS
+          cd ..
+          VERSION="$VERSION" TAG="$TAG" python3 - <<'PY'
+          import datetime, glob, hashlib, json, os
 
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          dist = "dist"
+          checksums = {}
+          with open(os.path.join(dist, "SHA256SUMS"), encoding="utf-8") as fh:
+              for line in fh:
+                  digest, name = line.strip().split(None, 1)
+                  checksums[name] = digest
+
+          deps_linux = [
+              "glibc", "libgcc_s", "libxkbcommon", "libwayland-client",
+              "libX11", "libGL (libglvnd + system driver)", "libEGL (libglvnd + system driver)",
+          ]
+          deps_deb = [
+              "libc6 (>= 2.35)", "libgcc-s1", "libxkbcommon0", "libwayland-client0",
+              "libx11-6", "libgl1", "libegl1",
+          ]
+          deps_arch = ["glibc", "gcc-libs", "libxkbcommon", "wayland", "libx11", "libglvnd"]
+          deps_fedora = [
+              "glibc", "libgcc", "libxkbcommon", "libX11", "libwayland-client",
+              "libglvnd-glx", "libglvnd-egl",
+          ]
+          deps_windows = []
+
+          def platform_for(name):
+              if name.endswith(".pkg.tar.zst"):
+                  return ("Arch Linux / CachyOS", "x86_64", "pacman", deps_arch)
+              if name.endswith("ubuntu-22.04-amd64.deb"):
+                  return ("Ubuntu 22.04+ / AnduinOS (Ubuntu-based)", "amd64", "deb", deps_deb)
+              if name.endswith("debian-12-amd64.deb"):
+                  return ("Debian 12+", "amd64", "deb", deps_deb)
+              if name.endswith("-linux-x86_64.tar.gz"):
+                  return ("Linux (portable)", "x86_64", "tar.gz", deps_linux)
+              if name.endswith(".rpm"):
+                  return ("Fedora", "x86_64", "rpm", deps_fedora)
+              if name.endswith("-windows-x64-setup.exe"):
+                  return ("Windows 10/11", "x64", "inno-setup-exe", deps_windows)
+              if name.endswith("-windows-x64-portable.zip"):
+                  return ("Windows 10/11", "x64", "zip", deps_windows)
+              if name.endswith("-windows-x64-portable.exe"):
+                  return ("Windows 10/11", "x64", "exe", deps_windows)
+              return None
+
+          artifacts = []
+          for path in sorted(glob.glob(os.path.join(dist, "*"))):
+              name = os.path.basename(path)
+              info = platform_for(name)
+              if info is None:
+                  continue
+              distro, arch, fmt, deps = info
+              artifacts.append({
+                  "file": name,
+                  "os": "windows" if fmt in ("inno-setup-exe", "zip", "exe") else "linux",
+                  "distribution": distro,
+                  "architecture": arch,
+                  "format": fmt,
+                  "runtime_dependencies": deps,
+                  "build_status": "passed",
+                  "sha256": checksums.get(name, ""),
+              })
+
+          manifest = {
+              "name": "LunaMail",
+              "version": version,
+              "tag": tag,
+              "commit": os.environ.get("GITHUB_SHA", ""),
+              "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "release_validation": "All packages are published only after their GitHub Actions build and validation jobs passed.",
+              "notes": {
+                  "anduinos": "AnduinOS 1.x/1.1 (Ubuntu 22.04 base) and AnduinOS 2.0 (Ubuntu 26.04 base) use the Ubuntu 22.04 .deb; the .deb is also validated inside ubuntu:22.04 and ubuntu:26.04 containers.",
+                  "windows": "Built with the static MSVC C runtime (+crt-static); no Visual C++ Redistributable or WebView2 runtime is required.",
+                  "architecture": "CI builds Linux x86_64/amd64 and Windows x64. AArch64/ARM64 is supported by source/PKGBUILD but is not built by CI.",
+              },
+              "artifacts": artifacts,
+          }
+          with open(os.path.join(dist, "release-manifest.json"), "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+          print(json.dumps(manifest, indent=2))
+          PY
+          ls -l dist
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            TAG="$GITHUB_REF_NAME"
-          else
-            TAG="v${VERSION}"
-          fi
-          ls -l dist
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "LunaMail ${TAG}" --generate-notes
+            gh release create "$TAG" --title "LunaMail $TAG" --generate-notes
           fi
           gh release upload "$TAG" dist/* --clobber

@@ -18,11 +18,13 @@ build:
 	cargo build --release --locked -p lunamail
 
 test:
-	cargo test --workspace
+	cargo test --workspace --locked
 
 install: build
 	install -Dm0755 target/release/lunamail "$(DESTDIR)$(PREFIX)/bin/lunamail"
 	install -Dm0644 assets/lunamail.desktop "$(DESTDIR)$(PREFIX)/share/applications/lunamail.desktop"
+	install -Dm0644 assets/io.github.JaganSrinivasan.LunaMail.metainfo.xml \
+		"$(DESTDIR)$(PREFIX)/share/metainfo/io.github.JaganSrinivasan.LunaMail.metainfo.xml"
 	for size in 16 24 32 48 64 128 256 512; do \
 		install -Dm0644 "assets/lunamail-$$size.png" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps/lunamail.png"; \
 	done
@@ -35,6 +37,7 @@ install: build
 uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/lunamail"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/lunamail.desktop"
+	rm -f "$(DESTDIR)$(PREFIX)/share/metainfo/io.github.JaganSrinivasan.LunaMail.metainfo.xml"
 	for size in 16 24 32 48 64 128 256 512; do \
 		rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps/lunamail.png"; \
 	done
@@ -42,4 +45,4 @@ uninstall:
 	@echo "Removed LunaMail binaries. Your local mail cache and settings were kept."
 
 deb:
-	packaging/debian/build-deb.sh $(VERSION)
+	bash packaging/debian/build-deb.sh $(VERSION)

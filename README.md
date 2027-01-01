@@ -80,62 +80,80 @@ LunaMail requests only these scopes: `https://mail.google.com/`, `userinfo.email
 
 ## Installation
 
-### Arch Linux (and CachyOS, Manjaro, EndeavourOS)
+All packages are built, tested and validated by GitHub Actions; download them from the [GitHub Releases](https://github.com/Jagan-Srinivasan/LunaMail/releases) page. Every release includes `SHA256SUMS` and `release-manifest.json`. Dependency details are in [PACKAGING-DEPENDENCIES.md](PACKAGING-DEPENDENCIES.md) and research sources in [PACKAGING-REFERENCES.md](PACKAGING-REFERENCES.md).
 
-From the repository:
+Supported formats (x86_64/amd64 only in CI): Arch/CachyOS `.pkg.tar.zst`, Ubuntu 22.04+ `.deb`, Debian 12+ `.deb`, AnduinOS `.deb`, Fedora `.rpm`, Windows 10/11 x64 installer `.exe` and portable `.zip`.
+
+### Arch Linux / CachyOS
+
+Install the release package:
+
+```bash
+sudo pacman -U lunamail-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+Or build with the AUR `PKGBUILD`:
 
 ```bash
 cd packaging/arch
 makepkg -si
 ```
 
-`PKGBUILD` builds the release binary and installs the binary, desktop entry, icons and license. You can also build yourself:
+Run `lunamail` from the application menu or terminal. Optional tray/keyring packages are listed in `optdepends` (for GNOME: `gnome-shell-extension-appindicator`; for KDE: `plasma-workspace`; keyring: `gnome-keyring`, `kwallet` or `keepassxc`).
+
+### Ubuntu 22.04 and newer / AnduinOS
+
+Use `lunamail-<version>-ubuntu-22.04-amd64.deb`. It is built on Ubuntu 22.04 (glibc 2.35) and works on Ubuntu 22.04+, AnduinOS 1.x (Ubuntu 22.04/24.04 base) and AnduinOS 2.x (Ubuntu 26.04/26.10 base).
 
 ```bash
-make install        # installs to /usr/local (needs permission for /usr/local)
-make install USER=1 # installs to ~/.local without sudo
+sudo apt install ./lunamail-0.1.0-ubuntu-22.04-amd64.deb
 ```
 
-### Debian and Ubuntu
+### Debian 12 and newer
 
-Build a `.deb` (requires `cargo` and `dpkg-dev`):
+Use `lunamail-<version>-debian-12-amd64.deb`, built in a Debian 12 environment:
 
 ```bash
-packaging/debian/build-deb.sh 0.1.0
-sudo apt install ./dist/lunamail_0.1.0_amd64.deb
+sudo apt install ./lunamail-0.1.0-debian-12-amd64.deb
 ```
 
-Or download the `.deb` from the GitHub Releases page:
+Optional integration packages (recommended): `gnome-keyring` or `kwalletd6` or `keepassxc`, `xdg-desktop-portal`, `fonts-dejavu-core`, and `gnome-shell-extension-appindicator` on GNOME.
+
+### Fedora
 
 ```bash
-sudo apt install ./lunamail_0.1.0_amd64.deb
+sudo dnf install ./lunamail-0.1.0-1.fcXX.x86_64.rpm
 ```
 
-### Windows 10 / 11
+Optional: `gnome-keyring`/`kwallet`, `xdg-desktop-portal`, `gnome-shell-extension-appindicator`, `dejavu-sans-fonts`.
 
-- **Installer:** run `lunamail-0.1.0-setup.exe` from the GitHub Releases page. It installs per-user by default and can optionally create a desktop shortcut and a startup entry.
-- **Portable executable:** download `lunamail-0.1.0-windows-x64-portable.exe` (or the `.zip`) and run it. No installation is needed.
+### Windows 10 / 11 (x64)
+
+- **Installer:** run `lunamail-<version>-windows-x64-setup.exe`. It installs per-user by default and can optionally create a desktop shortcut and a startup entry.
+- **Portable:** download `lunamail-<version>-windows-x64-portable.zip` (or `lunamail-<version>-windows-x64-portable.exe`) and run `lunamail.exe`. No installation is needed.
+- No WebView2, Visual C++ Redistributable, GTK, Qt or OpenSSL runtime is required (static CRT build, built-in HTML renderer, Windows Credential Manager).
 
 ### Build from source (any platform)
 
-Prerequisites: Rust 1.85+ (stable), a C and C++ compiler (bundled SQLite and litehtml), libclang, and a graphical session. On Debian/Ubuntu: `sudo apt install build-essential pkg-config libclang-dev`; on Windows also install LLVM (no GTK or webkit development packages are required).
+Prerequisites: Rust 1.85+ (stable), a C and C++ compiler (bundled SQLite, ring, litehtml), `pkg-config`, and a graphical session. On Debian/Ubuntu: `sudo apt install build-essential pkg-config desktop-file-utils`. On Windows, the MSVC build tools are enough; LLVM/libclang is not needed. No GTK, Qt/QML, WebView or libdbus development packages are required.
 
 ```bash
-git clone https://github.com/lunamail/lunamail.git
-cd lunamail
+git clone https://github.com/Jagan-Srinivasan/LunaMail.git
+cd LunaMail
 cargo build --release --locked -p lunamail
 ./target/release/lunamail
 ```
 
-Run tests with `cargo test --workspace`.
+Run tests with `cargo test --workspace --locked`. Optional Linux source install: `make install` (or `make install USER=1` for `~/.local`).
 
 ---
 
 ## Updating
 
-- **Arch:** pull the new source and run `makepkg -si` again, or update your AUR helper package.
-- **Debian/Ubuntu:** download the new `.deb` and run `sudo apt install ./lunamail_<new-version>_amd64.deb`.
-- **Windows:** run the new installer over the old one, or replace the portable `.exe`.
+- **Arch:** install the new `.pkg.tar.zst` with `sudo pacman -U`, or rebuild with `makepkg -si` / your AUR helper.
+- **Ubuntu / Debian / AnduinOS:** `sudo apt install ./lunamail-<new-version>-<ubuntu-22.04|debian-12>-amd64.deb`.
+- **Fedora:** `sudo dnf upgrade ./lunamail-<new-version>-1.fcXX.x86_64.rpm`.
+- **Windows:** run the new installer over the old one; it keeps settings and mail cache. Or replace the portable `.exe`.
 - **Source:** `git pull && make install`.
 - **In-app:** LunaMail checks mail automatically; releases are published on GitHub Releases. Settings and cached mail stay in place across updates.
 
@@ -144,9 +162,12 @@ Run tests with `cargo test --workspace`.
 ## Uninstalling
 
 - **Arch:** `sudo pacman -Rns lunamail`
-- **Debian/Ubuntu:** `sudo apt remove lunamail`
-- **Windows:** Settings > Apps > LunaMail > Uninstall (or delete the portable `.exe`).
+- **Ubuntu / Debian / AnduinOS:** `sudo apt remove lunamail`
+- **Fedora:** `sudo dnf remove lunamail`
+- **Windows:** Settings > Apps > LunaMail > Uninstall (or delete the portable files).
 - **Source install:** `make uninstall` (or `make uninstall USER=1`).
+
+Uninstalling removes application files only; user data is kept.
 
 Remove local data and credentials yourself if you want a clean removal:
 
@@ -182,13 +203,17 @@ Useful commands and tools:
 
 ## Continuous integration and releases
 
-- `.github/workflows/ci.yml` runs tests and a release build on Linux for pushes and pull requests.
-- `.github/workflows/release.yml` runs on `v*` tags (or manually) and builds:
-  - Linux: release binary, portable `.tar.gz` with checksum, `.deb` package;
-  - Windows: portable `.exe` / `.zip` and the Inno Setup installer (`.exe`);
-  - publishes all files to the GitHub Release.
+- `.github/workflows/ci.yml` runs `cargo test --workspace --locked` on Ubuntu 22.04 and Windows, and builds the release binary.
+- `.github/workflows/release.yml` runs on pushes, pull requests, manual dispatch and `v*` tags:
+  - **Arch Linux / CachyOS:** builds and validates in an `archlinux:latest` container with `makepkg`, uploads `.pkg.tar.zst`.
+  - **Ubuntu 22.04+:** builds on `ubuntu-22.04`, tests, builds `.deb` and portable `.tar.gz`, validates install/ldd/desktop/uninstall, runs a diagnostic headless screenshot check.
+  - **Debian 12+:** builds and validates in a `rust:bookworm` (Debian 12) container, uploads `.deb`.
+  - **AnduinOS compatibility:** installs and validates the Ubuntu-built `.deb` in `ubuntu:22.04` and `ubuntu:26.04` containers.
+  - **Fedora:** builds and validates in a `fedora:latest` container with `rpmbuild`, uploads `.rpm`.
+  - **Windows:** tests, builds with static CRT, creates portable `.zip`/`.exe` and Inno Setup `.exe`, validates PE architecture, ZIP contents, installer metadata, silent install, `--version`, uninstall and user-data preservation.
+  - **Release job (only on `v*` tags):** waits for all build jobs, generates `SHA256SUMS` and `release-manifest.json`, and publishes the packages to the GitHub Release. Failed builds are not published; logs are kept as workflow artifacts.
 
-The Arch `PKGBUILD` is in `packaging/arch/PKGBUILD` for `makepkg` or AUR packaging.
+The Arch `PKGBUILD` is in `packaging/arch/PKGBUILD`, the Fedora spec in `packaging/fedora/lunamail.spec`, the Debian packaging in `packaging/debian/`, and the Windows installer script in `packaging/windows/lunamail.iss`. CI helper scripts are in `packaging/ci/`.
 
 ## Known limitations
 
@@ -196,6 +221,9 @@ The Arch `PKGBUILD` is in `packaging/arch/PKGBUILD` for `makepkg` or AUR packagi
 - Attachments can be opened or saved; inline preview is not included.
 - Sending uses plain-text bodies. Drafts are created/updated through Gmail's drafts API.
 - Only Gmail / Google Workspace accounts that allow Gmail API access are supported (Google accounts with Gmail).
+- CI builds Linux x86_64/amd64 and Windows x64 only. ARM64 is supported by source and listed in the Arch `PKGBUILD` but is not built by CI.
+- AnduinOS has no official CI image; compatibility is checked on the matching Ubuntu base containers (22.04 for AnduinOS 1.x, 26.04 for AnduinOS 2.x).
+- Windows installers are unsigned (no code-signing certificate); SmartScreen may show a warning.
 
 ## License
 

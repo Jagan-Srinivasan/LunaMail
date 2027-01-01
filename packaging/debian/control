@@ -5,8 +5,8 @@ Priority: optional
 Architecture: amd64
 Maintainer: LunaMail contributors <lunamail@example.invalid>
 Installed-Size: 22000
-Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libwayland-client0, libx11-6, fonts-dejavu-core
-Recommends: gnome-keyring | kwalletd6 | keepassxc, xdg-desktop-portal
+Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libwayland-client0, libx11-6, libgl1, libegl1
+Recommends: gnome-keyring | kwalletd6 | keepassxc, xdg-desktop-portal, fonts-dejavu-core, gnome-shell-extension-appindicator
 Description: Lightweight Gmail desktop client
  LunaMail is a fast, memory-efficient Gmail client built with Rust and egui.
  It signs in with Google OAuth 2.0, uses the official Gmail API only, caches

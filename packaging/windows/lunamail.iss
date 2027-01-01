@@ -2,6 +2,10 @@
 ; Build after `cargo build --release -p lunamail`:
 ;   iscc /DAppVersion=0.1.0 packaging\windows\lunamail.iss
 ; Output: dist\lunamail-0.1.0-setup.exe
+;
+; Uninstalling removes only installed application files. User settings, mail
+; cache and credentials in %APPDATA%\lunamail and Windows Credential Manager
+; are deliberately left in place.
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
@@ -9,15 +13,18 @@
 
 #define AppName "LunaMail"
 #define AppExe "lunamail.exe"
+#define AppRepo "https://github.com/Jagan-Srinivasan/LunaMail"
 #define SourceRoot "..\.."
 
 [Setup]
 AppId={{8F3C2A54-2B7B-4C1E-9A55-6E2E4F7B4C11}
 AppName={#AppName}
 AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
 AppPublisher=LunaMail contributors
-AppPublisherURL=https://github.com/lunamail/lunamail
-AppSupportURL=https://github.com/lunamail/lunamail/issues
+AppPublisherURL={#AppRepo}
+AppSupportURL={#AppRepo}/issues
+AppUpdatesURL={#AppRepo}/releases
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -33,6 +40,12 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=force
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppVersion}
+VersionInfoCompany=LunaMail contributors
+VersionInfoDescription={#AppName} Setup
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -54,7 +67,3 @@ Name: "{userstartup}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--hi
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
-
-[UninstallDelete]
-Type: filesandordirs; Name: "{localappdata}\lunamail"
-Type: filesandordirs; Name: "{userappdata}\lunamail"

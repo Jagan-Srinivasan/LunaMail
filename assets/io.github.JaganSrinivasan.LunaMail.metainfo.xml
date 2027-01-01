@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.JaganSrinivasan.LunaMail</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>LunaMail</name>
+  <summary>Lightweight Gmail desktop client</summary>
+  <description>
+    <p>
+      LunaMail is a fast, memory-efficient Gmail client built with Rust and egui.
+      It signs in with Google OAuth 2.0, uses the official Gmail API only, caches
+      mail locally in SQLite, stores credentials in the OS keyring, and lives in
+      the system tray.
+    </p>
+  </description>
+  <launchable type="desktop-id">lunamail.desktop</launchable>
+  <url type="homepage">https://github.com/Jagan-Srinivasan/LunaMail</url>
+  <url type="bugtracker">https://github.com/Jagan-Srinivasan/LunaMail/issues</url>
+  <url type="vcs-browser">https://github.com/Jagan-Srinivasan/LunaMail</url>
+  <provides>
+    <binary>lunamail</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-31"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>
