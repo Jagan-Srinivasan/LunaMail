@@ -26,6 +26,8 @@ pub struct Settings {
     pub reading_pane: bool,
     pub sender_pictures: bool,
     pub skin: Option<String>,
+    /// Sender emails hidden from the list ("Block sender").
+    pub blocked_senders: Vec<String>,
 }
 
 impl Default for Settings {
@@ -45,6 +47,7 @@ impl Default for Settings {
             reading_pane: true,
             sender_pictures: true,
             skin: None,
+            blocked_senders: Vec::new(),
         }
     }
 }

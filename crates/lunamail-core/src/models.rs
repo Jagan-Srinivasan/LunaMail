@@ -141,6 +141,8 @@ pub struct MessageFull {
     pub snippet: String,
     pub message_id_header: String,
     pub references: String,
+    #[serde(default)]
+    pub list_unsubscribe: String,
     pub unread: bool,
     pub starred: bool,
 }

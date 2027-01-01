@@ -72,39 +72,60 @@ pub struct LinuxTray {
 
 #[cfg(target_os = "linux")]
 fn icon_pixmaps(unread: u32) -> Vec<ksni::Icon> {
-    // 32x32 makes the badge readable; desktops scale as needed.
-    let size = 32u32;
-    let base = image::load_from_memory(include_bytes!("../../../assets/lunamail-64.png"))
+    // Ship every common panel icon size as its own crisp pixmap. Hosts that
+    // upscale a single 32px pixmap (for example on HiDPI panels, or before the
+    // icon cache is refreshed after the first install) show a blurry icon.
+    const SIZES: [u32; 6] = [16, 22, 24, 32, 48, 64];
+    let base = image::load_from_memory(include_bytes!("../../../assets/lunamail-256.png"))
         .ok()
-        .map(|img| img.resize_exact(size, size, image::imageops::FilterType::Lanczos3).to_rgba8());
-    let Some(mut img) = base else {
+        .map(|img| img.to_rgba8());
+    let Some(base) = base else {
         return Vec::new();
     };
-    if unread > 0 {
-        // Small accent dot in the top-right corner marks unread mail even where
-        // the tray only shows an icon.
-        let r = 6.0f32;
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f32 - (size as f32 - r - 1.0);
-                let dy = y as f32 - (r + 1.0);
-                if dx * dx + dy * dy <= r * r {
-                    let px = img.get_pixel_mut(x, y);
-                    *px = image::Rgba([255, 92, 122, 255]);
+    SIZES
+        .iter()
+        .filter_map(|&size| {
+            let mut img = image::imageops::resize(
+                &base,
+                size,
+                size,
+                image::imageops::FilterType::Lanczos3,
+            );
+            if unread > 0 {
+                // Accent dot in the top-right corner marks unread mail even
+                // where the tray only shows an icon. Drawn with anti-aliasing.
+                let r = (size as f32 * 0.19).max(2.4);
+                let cx = size as f32 - r - 1.0;
+                let cy = r + 1.0;
+                for y in 0..size {
+                    for x in 0..size {
+                        let dx = x as f32 + 0.5 - cx;
+                        let dy = y as f32 + 0.5 - cy;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let cover = (r - dist + 0.5).clamp(0.0, 1.0);
+                        if cover > 0.0 {
+                            let px = img.get_pixel_mut(x, y);
+                            let a = cover;
+                            px.0[0] = (255.0 * a + px.0[0] as f32 * (1.0 - a)) as u8;
+                            px.0[1] = (92.0 * a + px.0[1] as f32 * (1.0 - a)) as u8;
+                            px.0[2] = (122.0 * a + px.0[2] as f32 * (1.0 - a)) as u8;
+                            px.0[3] = (255.0 * a + px.0[3] as f32 * (1.0 - a)) as u8;
+                        }
+                    }
                 }
             }
-        }
-    }
-    // StatusNotifierItem wants ARGB32 in network byte order.
-    let data = img
-        .pixels()
-        .flat_map(|p| [p[3], p[0], p[1], p[2]])
-        .collect::<Vec<u8>>();
-    vec![ksni::Icon {
-        width: size as i32,
-        height: size as i32,
-        data,
-    }]
+            // StatusNotifierItem wants ARGB32 in network byte order.
+            let data = img
+                .pixels()
+                .flat_map(|p| [p[3], p[0], p[1], p[2]])
+                .collect::<Vec<u8>>();
+            Some(ksni::Icon {
+                width: size as i32,
+                height: size as i32,
+                data,
+            })
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -286,7 +307,8 @@ pub fn spawn(actions: UnboundedSender<TrayAction>) -> Option<TrayHandle> {
         &quit_item,
     ]);
 
-    let icon = image::load_from_memory(include_bytes!("../../../assets/lunamail-64.png"))
+    // 32px matches the Windows tray icon slot at 100-200% scaling.
+    let icon = image::load_from_memory(include_bytes!("../../../assets/lunamail-32.png"))
         .ok()
         .map(|img| {
             let rgba = img.to_rgba8();

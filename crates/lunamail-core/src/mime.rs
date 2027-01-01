@@ -424,6 +424,7 @@ pub fn message_from_api(msg: &GmailMessage, account_id: &str) -> MessageFull {
             .unwrap_or("")
             .to_string(),
         references: header(&payload, "References").unwrap_or("").to_string(),
+        list_unsubscribe: header(&payload, "List-Unsubscribe").unwrap_or("").to_string(),
         unread: msg.label_ids.iter().any(|l| l == "UNREAD"),
         starred: msg.label_ids.iter().any(|l| l == "STARRED"),
     }
@@ -568,6 +569,7 @@ pub fn parse_raw_message(raw: &[u8], account_id: &str) -> Option<MessageFull> {
         snippet: String::new(),
         message_id_header: message_id,
         references: parsed.headers.get_first_value("References").unwrap_or_default(),
+        list_unsubscribe: parsed.headers.get_first_value("List-Unsubscribe").unwrap_or_default(),
         unread: false,
         starred: false,
     })

@@ -6,6 +6,7 @@ use eframe::egui::{epaint::PathShape, Color32, Painter, Pos2, Shape, Stroke, Vec
 pub enum Icon {
     Menu, Inbox, Star, StarFilled, Send, Draft, Mail, MailOpen, Spam, Trash, Compose,
     Archive, Refresh, Settings, Sun, Moon, Back, Reply, Forward, Close, Attach,
+    Filter, MoreVert, Label, Smile,
 }
 
 pub fn draw(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
@@ -146,6 +147,30 @@ pub fn draw(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
         Icon::Close => {
             line(&[(5.0, 5.0), (15.0, 15.0)]);
             line(&[(15.0, 5.0), (5.0, 15.0)]);
+        }
+        Icon::Filter => {
+            // Gmail-style search options: three slider rails with knobs.
+            for y in [5.0, 10.0, 15.0] {
+                line(&[(3.0, y), (17.0, y)]);
+            }
+            line(&[(7.0, 3.0), (7.0, 7.0)]);
+            line(&[(13.0, 8.0), (13.0, 12.0)]);
+            line(&[(8.0, 13.0), (8.0, 17.0)]);
+        }
+        Icon::MoreVert => {
+            for y in [4.5, 10.0, 15.5] {
+                painter.circle_filled(at(10.0, y), 1.5 * k, color);
+            }
+        }
+        Icon::Label => {
+            closed(&[(2.5, 9.0), (9.0, 2.5), (17.5, 2.5), (17.5, 11.0), (11.0, 17.5)]);
+            painter.circle_filled(at(13.5, 6.5), 1.4 * k, color);
+        }
+        Icon::Smile => {
+            painter.circle_stroke(at(10.0, 10.0), 7.5 * k, stroke);
+            painter.circle_filled(at(7.3, 8.2), 1.1 * k, color);
+            painter.circle_filled(at(12.7, 8.2), 1.1 * k, color);
+            arc(10.0, 10.0, 4.0, 25.0, 155.0);
         }
     }
 }
