@@ -501,7 +501,11 @@ impl LunaApp {
     fn search_options_popup(&mut self, resp: &egui::Response, p: &Palette) {
         let mut changed = false;
         let mut run = false;
-        egui::Popup::menu(resp).show(|ui| {
+        // Keep the options panel open while clicking or typing inside its text
+        // fields; the default menu behavior closes on any click.
+        egui::Popup::menu(resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
             ui.set_width(560.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.add_space(6.0);
