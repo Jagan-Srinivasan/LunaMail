@@ -6,7 +6,7 @@
 PREFIX ?= /usr/local
 DESTDIR ?=
 APP_ID = lunamail
-VERSION = 0.1.0
+VERSION = 0.0.1
 
 ifeq ($(USER),1)
 PREFIX := $(HOME)/.local

@@ -1,8 +1,8 @@
-# 🌙 LunaMail
+# LunaMail
 
 **LunaMail is a lightweight, fast Gmail desktop client written in Rust with an egui/eframe interface.** It focuses on email only: Google sign-in, the official Gmail API, local caching, system tray and desktop notifications. It replaces the Electron-based Mailspring frontend with a native Rust application.
 
-<p align="center"><img src="assets/lunamail-256.png" width="128" alt="LunaMail logo"></p>
+<p align="center"><img src="assets/lunamail.svg" width="128" alt="LunaMail logo"></p>
 
 LunaMail is a GPL-3.0 derivative of [Mailspring](https://github.com/Foundry376/Mailspring). It preserves Mailspring's Google OAuth 2.0 workflow and GPL-3.0 licensing. See [NOTICE.md](NOTICE.md) and [LICENSE.md](LICENSE.md).
 
@@ -89,7 +89,7 @@ Supported formats (x86_64/amd64 only in CI): Arch/CachyOS `.pkg.tar.zst`, Ubuntu
 Install the release package:
 
 ```bash
-sudo pacman -U lunamail-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U lunamail-0.0.1-1-x86_64.pkg.tar.zst
 ```
 
 Or build with the AUR `PKGBUILD`:
@@ -106,7 +106,7 @@ Run `lunamail` from the application menu or terminal. Optional tray/keyring pack
 Use `lunamail-<version>-ubuntu-22.04-amd64.deb`. It is built on Ubuntu 22.04 (glibc 2.35) and works on Ubuntu 22.04+, AnduinOS 1.x (Ubuntu 22.04/24.04 base) and AnduinOS 2.x (Ubuntu 26.04/26.10 base).
 
 ```bash
-sudo apt install ./lunamail-0.1.0-ubuntu-22.04-amd64.deb
+sudo apt install ./lunamail-0.0.1-ubuntu-22.04-amd64.deb
 ```
 
 ### Debian 12 and newer
@@ -114,7 +114,7 @@ sudo apt install ./lunamail-0.1.0-ubuntu-22.04-amd64.deb
 Use `lunamail-<version>-debian-12-amd64.deb`, built in a Debian 12 environment:
 
 ```bash
-sudo apt install ./lunamail-0.1.0-debian-12-amd64.deb
+sudo apt install ./lunamail-0.0.1-debian-12-amd64.deb
 ```
 
 Optional integration packages (recommended): `gnome-keyring` or `kwalletd6` or `keepassxc`, `xdg-desktop-portal`, `fonts-dejavu-core`, and `gnome-shell-extension-appindicator` on GNOME.
@@ -122,7 +122,7 @@ Optional integration packages (recommended): `gnome-keyring` or `kwalletd6` or `
 ### Fedora
 
 ```bash
-sudo dnf install ./lunamail-0.1.0-1.fcXX.x86_64.rpm
+sudo dnf install ./lunamail-0.0.1-1.fcXX.x86_64.rpm
 ```
 
 Optional: `gnome-keyring`/`kwallet`, `xdg-desktop-portal`, `gnome-shell-extension-appindicator`, `dejavu-sans-fonts`.

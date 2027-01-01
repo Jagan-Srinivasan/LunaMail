@@ -3,7 +3,7 @@ members = ["crates/lunamail-core", "crates/lunamail-app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["LunaMail contributors", "Mailspring contributors (original OAuth client and design reference)"]

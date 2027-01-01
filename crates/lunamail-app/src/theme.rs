@@ -250,36 +250,8 @@ pub fn card_frame(p: &Palette, glass: bool) -> egui::Frame {
         .shadow(p.shadow)
 }
 
-/// LunaMail mark: a crescent moon cradling a small envelope.
-pub fn draw_logo(painter: &Painter, center: Pos2, size: f32, accent: Color32, moon_cut: Color32) {
-    let r = size * 0.42;
-    painter.circle_filled(center, r, accent);
-    painter.circle_filled(
-        center + Vec2::new(r * 0.42, -r * 0.22),
-        r * 0.86,
-        moon_cut,
-    );
-    painter.circle_filled(
-        center + Vec2::new(r * 0.38, -r * 0.05),
-        size * 0.05,
-        Color32::from_rgb(255, 255, 255),
-    );
-    let w = size * 0.42;
-    let h = w * 0.68;
-    let env = Rect::from_center_size(center + Vec2::new(size * 0.14, size * 0.2), Vec2::new(w, h));
-    painter.rect_filled(env, CornerRadius::same(4), Color32::from_rgb(245, 247, 255));
-    let stroke_col = Color32::from_rgb(110, 120, 170);
-    let top = env.left_top();
-    let right = env.right_top();
-    painter.line_segment(
-        [top, env.center() + Vec2::new(0.0, h * 0.08)],
-        Stroke::new(size * 0.035, stroke_col),
-    );
-    painter.line_segment(
-        [right, env.center() + Vec2::new(0.0, h * 0.08)],
-        Stroke::new(size * 0.035, stroke_col),
-    );
-}
+/// Embedded application icon, the same artwork as the desktop icon.
+pub const LOGO_PNG: &[u8] = include_bytes!("../../../assets/lunamail-256.png");
 
 pub fn relative_time(ms: i64) -> String {
     let Some(dt) = chrono::DateTime::from_timestamp_millis(ms) else {

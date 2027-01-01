@@ -8,7 +8,7 @@
 # the v$pkgver release tarball (`updpkgsums`).
 
 pkgname=lunamail
-pkgver=0.1.0
+pkgver=0.0.1
 pkgrel=1
 pkgdesc="Lightweight Gmail desktop client written in Rust and egui"
 arch=('x86_64' 'aarch64')

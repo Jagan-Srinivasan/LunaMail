@@ -380,6 +380,8 @@ pub struct LunaApp {
     toasts: Vec<Toast>,
     next_request: u64,
     last_theme_key: Option<(bool, [u8; 3])>,
+    /// Cached texture for the application icon shown in the top bar and login card.
+    logo_tex: Option<egui::TextureHandle>,
     last_tray_state: Option<(u32, bool, bool)>,
     quitting: bool,
     hidden: bool,
@@ -450,6 +452,7 @@ impl LunaApp {
             toasts: Vec::new(),
             next_request: 1,
             last_theme_key: None,
+            logo_tex: None,
             last_tray_state: None,
             quitting: false,
             hidden: false,
@@ -1215,6 +1218,26 @@ impl LunaApp {
         self.toast(msg, false);
     }
 
+    /// Returns the GPU texture for the embedded application icon, loading it on first use.
+    fn logo_texture(&mut self, ctx: &Context) -> egui::TextureId {
+        if self.logo_tex.is_none() {
+            let img = image::load_from_memory(theme::LOGO_PNG)
+                .expect("embedded LunaMail icon")
+                .to_rgba8();
+            let size = [img.width() as usize, img.height() as usize];
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                size,
+                img.as_flat_samples().as_slice(),
+            );
+            self.logo_tex = Some(ctx.load_texture(
+                "lunamail_logo",
+                color,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        self.logo_tex.as_ref().expect("logo texture").id()
+    }
+
     fn palette_for(&self, ctx: &Context) -> Palette {
         let dark = match self.settings.theme {
             ThemeMode::Light => false,
@@ -1250,7 +1273,13 @@ impl LunaApp {
                 ui.set_width(360.0);
                 ui.vertical_centered(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(92.0), Sense::hover());
-                    theme::draw_logo(ui.painter(), rect.center(), 92.0, p.accent, p.surface);
+                    let tex = self.logo_texture(ui.ctx());
+                    ui.painter().image(
+                        tex,
+                        rect,
+                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("LunaMail")
@@ -1370,7 +1399,13 @@ impl LunaApp {
             }
             ui.add_space(12.0);
             let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-            theme::draw_logo(ui.painter(), logo_rect.center(), 28.0, p.accent, p.bg);
+            let tex = self.logo_texture(ui.ctx());
+            ui.painter().image(
+                tex,
+                logo_rect,
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
             ui.add_space(8.0);
             ui.label(
                 RichText::new("LunaMail")

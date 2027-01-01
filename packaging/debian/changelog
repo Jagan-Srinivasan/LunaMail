@@ -1,4 +1,4 @@
-lunamail (0.1.0) stable; urgency=medium
+lunamail (0.0.1) stable; urgency=medium
 
   * Initial LunaMail release: Rust + egui Gmail client, Google sign-in,
     Gmail API sync, system tray and notifications.

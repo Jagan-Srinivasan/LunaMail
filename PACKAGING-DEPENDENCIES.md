@@ -1,7 +1,7 @@
 # LunaMail packaging dependencies
 
 This file records the real build-time and runtime dependencies of LunaMail
-(version 0.1.0), checked against `Cargo.toml`, `Cargo.lock`, the crate sources
+(version 0.0.1), checked against `Cargo.toml`, `Cargo.lock`, the crate sources
 and `cargo tree -p lunamail -i <crate>`.
 
 Commands used for verification:

@@ -1,5 +1,5 @@
 Name:           lunamail
-Version:        0.1.0
+Version:        0.0.1
 Release:        1%{?dist}
 Summary:        Lightweight Gmail desktop client written in Rust and egui
 License:        GPL-3.0-only
@@ -84,5 +84,5 @@ fi
 %license LICENSE.md
 
 %changelog
-* Fri Jan 01 2027 LunaMail contributors <lunamail@example.invalid> - 0.1.0-1
+* Fri Jan 01 2027 LunaMail contributors <lunamail@example.invalid> - 0.0.1-1
 - Initial LunaMail package

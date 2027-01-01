@@ -1,14 +1,14 @@
 ; Inno Setup script for the LunaMail Windows installer.
 ; Build after `cargo build --release -p lunamail`:
-;   iscc /DAppVersion=0.1.0 packaging\windows\lunamail.iss
-; Output: dist\lunamail-0.1.0-setup.exe
+;   iscc /DAppVersion=0.0.1 packaging\windows\lunamail.iss
+; Output: dist\lunamail-0.0.1-setup.exe
 ;
 ; Uninstalling removes only installed application files. User settings, mail
 ; cache and credentials in %APPDATA%\lunamail and Windows Credential Manager
 ; are deliberately left in place.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.0.1"
 #endif
 
 #define AppName "LunaMail"

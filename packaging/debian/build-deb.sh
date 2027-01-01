@@ -6,7 +6,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.0.1}"
 ARCH="$(dpkg --print-architecture)"
 OUT="${ROOT}/dist"
 STAGE="$(mktemp -d)"
