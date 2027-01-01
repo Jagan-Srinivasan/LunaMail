@@ -30,11 +30,17 @@ fi
 echo "== Desktop entry and asset checks"
 desktop-file-validate /usr/share/applications/lunamail.desktop
 for size in 16 24 32 48 64 128 256 512; do
-  test -f "/usr/share/icons/hicolor/${size}x${size}/apps/lunamail.png"
+  icon="/usr/share/icons/hicolor/${size}x${size}/apps/lunamail.png"
+  if [[ ! -f "$icon" ]]; then echo "ERROR: missing $icon"; exit 1; fi
 done
-test -f /usr/share/metainfo/io.github.JaganSrinivasan.LunaMail.metainfo.xml
-test -f /usr/share/doc/lunamail/LICENSE.md
-test -f /usr/share/doc/lunamail/copyright
+metainfo="/usr/share/metainfo/io.github.JaganSrinivasan.LunaMail.metainfo.xml"
+if [[ ! -f "$metainfo" ]]; then echo "ERROR: missing $metainfo"; exit 1; fi
+# Containers can exclude /usr/share/doc from installed files, so verify docs in the package listing.
+grep -q "usr/share/doc/lunamail/LICENSE.md" /tmp/contents.txt
+if ! grep -q "usr/share/doc/lunamail/copyright" /tmp/contents.txt; then
+  echo "ERROR: package is missing doc files"
+  exit 1
+fi
 
 echo "== CLI check"
 lunamail --version | tee /tmp/version.txt
