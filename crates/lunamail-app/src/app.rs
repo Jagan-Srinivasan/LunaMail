@@ -2018,6 +2018,62 @@ impl LunaApp {
 
 
 
+    /// Right-side list toolbar controls: reading-pane toggle, section filter and
+    /// optional conversation count. Drawn inside a right-to-left layout.
+    fn toolbar_right_controls(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        searching: bool,
+        show_count: bool,
+    ) {
+        if !searching {
+            if ui
+                .selectable_label(self.settings.reading_pane, "Reading pane")
+                .clicked()
+            {
+                self.settings.reading_pane = !self.settings.reading_pane;
+                self.settings.save();
+            }
+            ui.add_space(4.0);
+            let label = format!("Filter: {}", self.section_filter.label());
+            let resp = ui
+                .add(
+                    egui::Button::new(RichText::new(label).size(12.0).color(p.text))
+                        .fill(p.surface_alt)
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::new(0.0, 26.0)),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Choose the filter for this section");
+            egui::Popup::menu(&resp).show(|ui| {
+                ui.set_min_width(170.0);
+                for filter in SectionFilter::ALL {
+                    if ui
+                        .selectable_label(self.section_filter == filter, filter.label())
+                        .clicked()
+                    {
+                        self.section_filter = filter;
+                        self.needs_refresh = true;
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if show_count {
+            ui.add_space(8.0);
+            let n = self.threads.len();
+            ui.label(
+                RichText::new(format!(
+                    "{n} conversation{}",
+                    if n == 1 { "" } else { "s" }
+                ))
+                .size(12.0)
+                .color(p.text_faint),
+            );
+        }
+    }
+
     fn ui_list(&mut self, ui: &mut Ui, p: &Palette) {
         let title = match &self.folder {
             Selection::Inbox => "Inbox".to_string(),
@@ -2050,6 +2106,8 @@ impl LunaApp {
             && self.threads.iter().all(|t| self.checked.contains(&t.id));
         let some_checked = !self.checked.is_empty();
         let mut toolbar_action: Option<BulkAction> = None;
+        // Use a two-row toolbar when the list pane is narrow so controls never overlap.
+        let compact_toolbar = ui.available_width() < 540.0;
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             // Gmail-style select-all checkbox with a dropdown menu.
@@ -2170,53 +2228,34 @@ impl LunaApp {
                     );
                 }
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(6.0);
-                if !searching {
-                    if ui
-                        .selectable_label(self.settings.reading_pane, "Reading pane")
-                        .clicked()
-                    {
-                        self.settings.reading_pane = !self.settings.reading_pane;
-                        self.settings.save();
-                    }
-                    ui.add_space(4.0);
-                    let label = format!("Filter: {}", self.section_filter.label());
-                    let resp = ui
-                        .add(
-                            egui::Button::new(RichText::new(label).size(12.0).color(p.text))
-                                .fill(p.surface_alt)
-                                .corner_radius(CornerRadius::same(14))
-                                .min_size(Vec2::new(0.0, 26.0)),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Choose the filter for this section");
-                    egui::Popup::menu(&resp).show(|ui| {
-                        ui.set_min_width(170.0);
-                        for filter in SectionFilter::ALL {
-                            if ui
-                                .selectable_label(self.section_filter == filter, filter.label())
-                                .clicked()
-                            {
-                                self.section_filter = filter;
-                                self.needs_refresh = true;
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-                let n = self.threads.len();
-                ui.label(
-                    RichText::new(format!(
-                        "{n} conversation{}",
-                        if n == 1 { "" } else { "s" }
-                    ))
-                    .size(12.0)
-                    .color(p.text_faint),
-                );
-            });
+            if !compact_toolbar {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    self.toolbar_right_controls(ui, p, searching, true);
+                });
+            } else {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    let n = self.threads.len();
+                    ui.label(
+                        RichText::new(format!(
+                            "{n} conversation{}",
+                            if n == 1 { "" } else { "s" }
+                        ))
+                        .size(12.0)
+                        .color(p.text_faint),
+                    );
+                });
+            }
         });
+        if compact_toolbar && !searching {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    self.toolbar_right_controls(ui, p, searching, false);
+                });
+            });
+        }
         if let Some(bulk) = toolbar_action {
             self.apply_bulk_action(bulk);
         }
