@@ -311,9 +311,11 @@ jobs:
 
           # Installer metadata.
           $vi = (Get-Item $setup).VersionInfo
-          if ($vi.ProductName -ne 'LunaMail') { throw "Installer ProductName is '$($vi.ProductName)'" }
-          if (-not $vi.ProductVersion.StartsWith($version)) { throw "Installer ProductVersion is '$($vi.ProductVersion)'" }
-          Log "Installer metadata: $($vi.ProductName) $($vi.ProductVersion)"
+          $productName = "$($vi.ProductName)".Trim()
+          $productVersion = "$($vi.ProductVersion)".Trim()
+          if ($productName -ne 'LunaMail') { throw "Installer ProductName is '$productName'" }
+          if (-not $productVersion.StartsWith($version)) { throw "Installer ProductVersion is '$productVersion'" }
+          Log "Installer metadata: $productName $productVersion"
 
           # Silent install and installed program check.
           $dir = Join-Path $env:TEMP "LunaMailInstall"
