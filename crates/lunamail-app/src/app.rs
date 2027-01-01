@@ -537,16 +537,23 @@ impl LunaApp {
                     150.0,
                 );
                 ui.add_space(6.0);
-                changed |= ui
-                    .add(
-                        TextEdit::singleline(&mut self.search_opts.size_value)
-                            .id(egui::Id::unique("opt_size_value"))
-                            .hint_text(RichText::new("0").color(p.text_faint))
-                            .frame(Frame::new())
-                            .desired_width(90.0)
-                            .font(FontId::proportional(13.5)),
-                    )
-                    .changed();
+                changed |= option_input(
+                    ui,
+                    p,
+                    egui::Id::unique("opt_size_value"),
+                    90.0,
+                    |ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.search_opts.size_value)
+                                .id(egui::Id::unique("opt_size_value"))
+                                .hint_text(RichText::new("0").color(p.text_faint))
+                                .frame(Frame::new())
+                                .desired_width(90.0)
+                                .font(FontId::proportional(13.5)),
+                        )
+                        .changed()
+                    },
+                );
                 ui.add_space(6.0);
                 changed |= option_dropdown(
                     ui,
@@ -568,16 +575,26 @@ impl LunaApp {
                     140.0,
                 );
                 ui.add_space(6.0);
-                changed |= ui
-                    .add(
-                        TextEdit::singleline(&mut self.search_opts.after_date)
-                            .id(egui::Id::unique("opt_after_date"))
-                            .hint_text(RichText::new("After date (YYYY-MM-DD)").color(p.text_faint))
-                            .frame(Frame::new())
-                            .desired_width(180.0)
-                            .font(FontId::proportional(13.5)),
-                    )
-                    .changed();
+                changed |= option_input(
+                    ui,
+                    p,
+                    egui::Id::unique("opt_after_date"),
+                    180.0,
+                    |ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.search_opts.after_date)
+                                .id(egui::Id::unique("opt_after_date"))
+                                .hint_text(
+                                    RichText::new("After date (YYYY-MM-DD)")
+                                        .color(p.text_faint),
+                                )
+                                .frame(Frame::new())
+                                .desired_width(180.0)
+                                .font(FontId::proportional(13.5)),
+                        )
+                        .changed()
+                    },
+                );
             });
             ui.horizontal(|ui| {
                 option_label(ui, p, "Search");
@@ -4540,19 +4557,48 @@ fn option_label(ui: &mut Ui, p: &Palette, label: &str) {
     );
 }
 
+/// Draws a visible input box around a text field. The border uses the accent
+/// colour while the field has keyboard focus.
+fn option_input<R>(
+    ui: &mut Ui,
+    p: &Palette,
+    id: egui::Id,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let focused = ui.memory(|m| m.has_focus(id));
+    let stroke = if focused {
+        Stroke::new(1.5, p.accent)
+    } else {
+        Stroke::new(1.0, with_alpha(p.border, 180))
+    };
+    Frame::new()
+        .fill(p.surface)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(width);
+            add(ui)
+        })
+        .inner
+}
+
 fn option_text_row(ui: &mut Ui, p: &Palette, label: &str, value: &mut String, id: &str) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         option_label(ui, p, label);
-        changed = ui
-            .add(
+        let field_id = egui::Id::unique(id);
+        changed = option_input(ui, p, field_id, 380.0, |ui| {
+            ui.add(
                 TextEdit::singleline(value)
-                    .id(egui::Id::unique(id))
+                    .id(field_id)
                     .frame(Frame::new())
-                    .desired_width(410.0)
+                    .desired_width(380.0)
                     .font(FontId::proportional(13.5)),
             )
-            .changed();
+            .changed()
+        });
     });
     changed
 }
