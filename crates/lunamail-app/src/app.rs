@@ -4594,33 +4594,54 @@ impl LunaApp {
             }
         }
 
-        // Paste images from the clipboard as attachments (Ctrl+V).
+        // Paste files or images from the clipboard as attachments (Ctrl+V).
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+            let mut consumed = false;
             if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                if let Ok(img) = clipboard.get_image() {
-                    let w = img.width as u32;
-                    let h = img.height as u32;
-                    if let Some(rgba) = image::RgbaImage::from_raw(w, h, img.bytes.into_owned()) {
-                        let path = std::env::temp_dir().join(format!(
-                            "lunamail_paste_{}.png",
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis())
-                                .unwrap_or(0)
-                        ));
-                        if rgba.save(&path).is_ok() {
-                            let pstr = path.to_string_lossy().to_string();
-                            if !comp.draft.attachments.contains(&pstr) {
-                                if compose_validate_attachment(&pstr).is_ok() {
-                                    comp.draft.attachments.push(pstr);
-                                }
+                if let Ok(files) = clipboard.get().file_list() {
+                    for path in files {
+                        let pstr = path.to_string_lossy().to_string();
+                        if !comp.draft.attachments.contains(&pstr) {
+                            if compose_validate_attachment(&pstr).is_ok() {
+                                comp.draft.attachments.push(pstr);
+                                consumed = true;
+                            } else {
+                                comp.attachment_note = compose_validate_attachment(&pstr).err();
                             }
-                            ctx.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
-                            });
                         }
                     }
                 }
+                if !consumed {
+                    if let Ok(img) = clipboard.get_image() {
+                        let w = img.width as u32;
+                        let h = img.height as u32;
+                        if let Some(rgba) = image::RgbaImage::from_raw(w, h, img.bytes.into_owned()) {
+                            let path = std::env::temp_dir().join(format!(
+                                "lunamail_paste_{}.png",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis())
+                                    .unwrap_or(0)
+                            ));
+                            if rgba.save(&path).is_ok() {
+                                let pstr = path.to_string_lossy().to_string();
+                                if !comp.draft.attachments.contains(&pstr) {
+                                    if compose_validate_attachment(&pstr).is_ok() {
+                                        comp.draft.attachments.push(pstr);
+                                        consumed = true;
+                                    } else {
+                                        comp.attachment_note = compose_validate_attachment(&pstr).err();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if consumed {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
+                });
             }
         }
 
