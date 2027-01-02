@@ -287,12 +287,29 @@ pub fn spawn(state: SharedState, interval_secs: u64, cache_days: u32) -> Worker 
                                 let _ = tx.send(Event::SyncProgress("Searching Gmail…".into()));
                                 for account in accounts {
                                     let client = st.client(&account.id);
-                                    if let Ok(list) = client.list_threads(None, Some(&query), 40, None).await {
-                                        for tref in list.threads {
-                                            if sync::refresh_thread(&st, &account, &tref.id).await.is_ok() {
-                                                let _ = tref;
+                                    let mut page_token: Option<String> = None;
+                                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                                    loop {
+                                        match client.list_threads(None, Some(&query), 100, page_token.as_deref()).await {
+                                            Ok(list) => {
+                                                for tref in list.threads {
+                                                    if seen.insert(tref.id.clone()) {
+                                                        let _ = sync::refresh_thread(&st, &account, &tref.id).await;
+                                                        tokio::task::yield_now().await;
+                                                    }
+                                                }
+                                                page_token = list.next_page_token;
+                                                if page_token.is_none() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                if e.is_auth() {
+                                                }
+                                                break;
                                             }
                                         }
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
                                     }
                                 }
                                 let _ = tx.send(Event::SyncIdle);
