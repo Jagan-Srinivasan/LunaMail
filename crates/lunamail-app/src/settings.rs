@@ -18,10 +18,13 @@ pub const WHEEL_SCROLL_RANGE: std::ops::RangeInclusive<f32> = 170.0..=800.0;
 /// Allowed range for the trackpad speed setting.
 pub const TRACKPAD_SCROLL_RANGE: std::ops::RangeInclusive<f32> = 0.1..=8.0;
 /// Choices for how long old mail stays in the local cache, in days.
-pub const CACHE_DAY_OPTIONS: [(u32, &str); 4] = [
+pub const CACHE_DAY_OPTIONS: [(u32, &str); 7] = [
     (7, "Last 7 days"),
     (14, "Last 14 days"),
     (30, "Last 30 days"),
+    (90, "Last 3 months"),
+    (180, "Last 6 months"),
+    (270, "Last 9 months"),
     (365, "Last year"),
 ];
 /// Default cache period: 30 days.
