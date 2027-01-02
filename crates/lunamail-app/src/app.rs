@@ -6892,7 +6892,10 @@ impl eframe::App for LunaApp {
         // binding. Do not turn that request into a hidden background process:
         // keep close-to-tray available on desktop environments where it is
         // explicitly enabled, but always honour close requests under Hyprland.
+        let running_under_hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
         if ctx.input(|i| i.viewport().close_requested())
+            && self.settings.close_to_tray
+            && !running_under_hyprland
             && !self.quitting
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
