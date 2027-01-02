@@ -143,10 +143,68 @@ pub fn take() -> Vec<Vec<String>> {
     }).collect()
 }
 
+/// Oldest GNOME Shell supported: the one in Ubuntu 22.04.
+const GNOME_OLDEST: u32 = 42;
+/// GNOME 45 switched extensions to ES modules.
+const GNOME_ESM: u32 = 45;
+/// GNOME refuses versions an extension does not list, so list future ones too.
+const GNOME_LISTED: u32 = 60;
+
+fn gnome_major() -> Option<u32> {
+    let out = std::process::Command::new("gnome-shell").arg("--version").output().ok()?;
+    parse_gnome_major(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_gnome_major(version: &str) -> Option<u32> {
+    version.split_whitespace().last()?.split('.').next()?.parse().ok()
+}
+
+/// `metadata.json` and `extension.js` for the installed GNOME Shell. An unknown
+/// version is treated as a current one.
+fn gnome_files(major: Option<u32>) -> std::io::Result<(String, String)> {
+    let modern = include_str!("../widgets/extension.js");
+    let legacy = major.is_some_and(|m| m < GNOME_ESM);
+    if major.is_some_and(|m| m < GNOME_OLDEST) {
+        return Err(std::io::Error::other("the extension needs GNOME 42 or newer"));
+    }
+    let versions: Vec<String> = if legacy {
+        (GNOME_OLDEST..GNOME_ESM).map(|v| v.to_string()).collect()
+    } else {
+        let newest = major.map_or(GNOME_LISTED, |m| GNOME_LISTED.max(m + 5));
+        (GNOME_ESM..=newest).map(|v| v.to_string()).collect()
+    };
+    let mut metadata: serde_json::Value = serde_json::from_str(include_str!("../widgets/gnome.json"))?;
+    metadata["shell-version"] = versions.into();
+    let script = if legacy { legacy_script(modern) } else { modern.to_string() };
+    Ok((metadata.to_string(), script))
+}
+
+/// Rewrites the ES module for GNOME 42-44, which predates `import`. The body of
+/// the extension is the same for every version.
+fn legacy_script(modern: &str) -> String {
+    let body: String = modern
+        .lines()
+        .filter(|line| !line.starts_with("import "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let body = body
+        .replace("export default class LunaMail extends Extension {", "class LunaMail {")
+        .replace("this.uuid", "'lunamail@lunamail.app'");
+    format!(
+        "const {{St, Gio, GLib}} = imports.gi;\n\
+         const Main = imports.ui.main;\n\
+         const PanelMenu = imports.ui.panelMenu;\n\
+         const PopupMenu = imports.ui.popupMenu;\n\
+         {body}\n\
+         function init() {{\n    return new LunaMail();\n}}\n"
+    )
+}
+
 pub fn install(target: &str) -> std::io::Result<()> {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let xdg = |var: &str, def: &str| std::env::var(var).map(PathBuf::from).unwrap_or_else(|_| home.join(def));
-    let exe = std::env::current_exe()?.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    // Linux appends " (deleted)" when the running program was replaced by an update.
+    let exe = std::env::current_exe()?.to_string_lossy().trim_end_matches(" (deleted)").replace('\\', "\\\\").replace('"', "\\\"");
     let put = |dir: PathBuf, name: &str, text: &str| -> std::io::Result<()> {
         let path = dir.join(name);
         std::fs::create_dir_all(path.parent().unwrap_or(&dir))?;
@@ -166,8 +224,9 @@ pub fn install(target: &str) -> std::io::Result<()> {
         }
         "gnome" => {
             let dir = xdg("XDG_DATA_HOME", ".local/share").join("gnome-shell/extensions/lunamail@lunamail.app");
-            put(dir.clone(), "metadata.json", include_str!("../widgets/gnome.json"))?;
-            put(dir, "extension.js", include_str!("../widgets/extension.js"))
+            let (metadata, script) = gnome_files(gnome_major())?;
+            put(dir.clone(), "metadata.json", &metadata)?;
+            put(dir, "extension.js", &script)
         }
         _ => {
             let dir = xdg("XDG_DATA_HOME", ".local/share").join("plasma/plasmoids/app.lunamail.widget");
@@ -197,6 +256,21 @@ mod tests {
             }
         }
         db
+    }
+
+    #[test]
+    fn gnome_extension_matches_the_shell_version() {
+        assert_eq!(parse_gnome_major("GNOME Shell 42.9\n"), Some(42));
+        assert_eq!(parse_gnome_major("GNOME Shell 51.1"), Some(51));
+        let (metadata, script) = gnome_files(Some(42)).unwrap();
+        assert!(metadata.contains(r#""42","43","44""#) && !metadata.contains(r#""45""#));
+        assert!(script.contains("function init()") && !script.contains("\nimport ") && !script.contains("export default"));
+        for major in [Some(45), Some(51), Some(72), None] {
+            let (metadata, script) = gnome_files(major).unwrap();
+            assert!(script.contains("export default class"));
+            assert!(metadata.contains(&format!("\"{}\"", major.unwrap_or(GNOME_LISTED))), "{major:?}");
+        }
+        assert!(gnome_files(Some(41)).is_err());
     }
 
     #[test]

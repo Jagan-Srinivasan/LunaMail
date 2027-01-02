@@ -32,7 +32,7 @@ LunaMail is a GPL-3.0 derivative of [Mailspring](https://github.com/Foundry376/M
 - Closing the window minimizes to the tray; background sync continues while hidden.
 - Unread count in the tray title/tooltip and notifications for new mail.
 - Clicking a notification opens the related conversation.
-- Linux desktop widgets (DMS, GNOME, Plasma) with an account selector; Settings chooses whether their unread count covers all accounts or one.
+- Linux desktop widgets (DMS, GNOME 42 and newer, Plasma) with an account selector; Settings chooses whether their unread count covers all accounts or one.
 - Optional start with the operating system (XDG autostart on Linux, `HKCU\...\Run` on Windows).
 - Desktop notifications use the freedesktop notification service on Linux and WinRT toasts on Windows.
 
