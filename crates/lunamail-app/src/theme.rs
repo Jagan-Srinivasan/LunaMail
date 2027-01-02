@@ -176,6 +176,18 @@ pub fn load_fonts(ctx: &Context) {
             list.insert(0, "luna-ui".into());
         }
     }
+    // Bundled colour emoji font so emojis render in full colour on every OS.
+    fonts.font_data.insert(
+        "luna-emoji".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../../../assets/NotoColorEmoji.ttf"
+        ))),
+    );
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        if let Some(list) = fonts.families.get_mut(&family) {
+            list.push("luna-emoji".into());
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
