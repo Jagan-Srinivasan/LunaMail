@@ -6958,9 +6958,10 @@ impl eframe::App for LunaApp {
         self.images.poll(&ctx);
 
         // Keyboard shortcuts
-        let (new_mail, focus_search) = ctx.input(|i| (
+        let (new_mail, focus_search, ctrl_refresh) = ctx.input(|i| (
             i.modifiers.command && i.key_pressed(egui::Key::N),
             i.modifiers.command && i.key_pressed(egui::Key::F),
+            i.modifiers.command && i.key_pressed(egui::Key::R),
         ));
         // Single-key shortcuts only apply while nothing has keyboard focus.
         let idle = self.compose.is_none() && !self.settings_open && !self.accounts.is_empty()
@@ -6988,8 +6989,9 @@ impl eframe::App for LunaApp {
             };
             self.needs_refresh = true;
         }
-        if refresh {
+        if refresh || ctrl_refresh {
             self.send(Command::Sync { notify: true });
+            self.needs_refresh = true;
         }
         if step != 0 && !self.threads.is_empty() {
             let current = self.threads.iter().position(|t| Some(&t.id) == self.selected_id.as_ref());
