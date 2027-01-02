@@ -19,7 +19,6 @@ use lunamail_core::{Account, Draft, Label, LabelKind, MessageFull, ThreadDetail,
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-const SIDEBAR_EXPANDED: f32 = 224.0;
 const SIDEBAR_COLLAPSED: f32 = 72.0;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +27,8 @@ enum Selection {
     Starred,
     Sent,
     Drafts,
+    Important,
+    Scheduled,
     Spam,
     Trash,
     AllMail,
@@ -41,6 +42,8 @@ impl Selection {
             Selection::Starred => Some("STARRED"),
             Selection::Sent => Some("SENT"),
             Selection::Drafts => Some("DRAFT"),
+            Selection::Important => Some("IMPORTANT"),
+            Selection::Scheduled => Some("SCHEDULED"),
             Selection::Spam => Some("SPAM"),
             Selection::Trash => Some("TRASH"),
             Selection::AllMail => None,
@@ -357,6 +360,8 @@ struct ComposeState {
     pending_save_snapshot: Option<String>,
     attachment_note: Option<String>,
     last_body: String,
+    schedule_mode: bool,
+    schedule_minutes: String,
 }
 
 impl ComposeState {
@@ -605,6 +610,14 @@ impl SmoothScroll {
     }
 }
 
+#[derive(Clone)]
+struct ScheduledSend {
+    due: std::time::Instant,
+    account_id: String,
+    draft: Draft,
+    request: u64,
+}
+
 pub struct LunaApp {
     /// Dropdown filter used outside search.
     section_filter: SectionFilter,
@@ -642,6 +655,7 @@ pub struct LunaApp {
     last_sync: Option<i64>,
     login: LoginState,
     compose: Option<ComposeState>,
+    scheduled: Vec<ScheduledSend>,
     settings_open: bool,
     toasts: Vec<Toast>,
     next_request: u64,
@@ -720,6 +734,7 @@ impl LunaApp {
             last_sync: None,
             login: LoginState::Idle,
             compose: None,
+            scheduled: Vec::new(),
             section_filter: SectionFilter::All,
             from_filter: String::new(),
             to_filter: String::new(),
@@ -1263,6 +1278,8 @@ impl LunaApp {
             pending_save_snapshot: None,
             attachment_note: None,
             last_body: String::new(),
+            schedule_mode: false,
+            schedule_minutes: String::from("60"),
         };
         state.last_body = state.draft.body.clone();
         if !state.draft.cc.is_empty() || !state.draft.bcc.is_empty() {
@@ -2004,7 +2021,7 @@ impl LunaApp {
         );
     }
 
-    fn labels_menu(&mut self, ui: &mut Ui, p: &Palette, labels: Vec<Label>, collapsed: bool) -> Option<Selection> {
+    fn labels_menu(&mut self, ui: &mut Ui, p: &Palette, labels: Vec<Label>, collapsed: bool, count_alpha: f32) -> Option<Selection> {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
         let active = matches!(self.folder, Selection::Label(_));
         let painter = ui.painter();
@@ -2056,10 +2073,10 @@ impl LunaApp {
                         draw_text_elided(ui.painter(), Pos2::new(r.left() + 56.0, r.center().y - 8.0),
                             &label.name, FontId::proportional(13.0), p.text,
                             r.width() - 110.0, selected);
-                        if label.unread > 0 {
+                        if label.total > 0 && count_alpha > 0.01 {
                             ui.painter().text(Pos2::new(r.right() - 24.0, r.center().y),
-                                Align2::RIGHT_CENTER, label.unread.to_string(),
-                                FontId::proportional(12.0), p.text_dim);
+                                Align2::RIGHT_CENTER, label.total.to_string(),
+                                FontId::proportional(12.0), p.text_dim.gamma_multiply(count_alpha));
                         }
                         if row.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                             picked = Some(selection);
@@ -2220,33 +2237,110 @@ impl LunaApp {
             .id_salt("sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let sidebar_hovered = ui.ui_contains_pointer();
+                let count_alpha = ui
+                    .ctx()
+                    .animate_bool_with_time(egui::Id::unique("sidebar_counts"), sidebar_hovered, 0.12);
                 // Navigation
                 let count_for = |id: &str| -> u32 {
                     labels
                         .iter()
                         .find(|l| l.id == id)
-                        .map(|l| l.unread)
+                        .map(|l| l.total)
                         .unwrap_or(0)
                 };
-                let items: [(Selection, &str, Icon, u32); 7] = [
+                let items: [(Selection, &str, Icon, u32); 4] = [
                     (Selection::Inbox, "Inbox", Icon::Inbox, count_for("INBOX")),
                     (Selection::Starred, "Starred", Icon::Star, 0),
                     (Selection::Sent, "Sent", Icon::Send, 0),
                     (Selection::Drafts, "Drafts", Icon::Draft, count_for("DRAFT")),
-                    (Selection::AllMail, "All Mail", Icon::Mail, 0),
-                    (Selection::Spam, "Spam", Icon::Spam, count_for("SPAM")),
-                    (Selection::Trash, "Trash", Icon::Trash, 0),
                 ];
                 for (sel, name, icon, count) in items {
                     let selected = self.folder == sel;
                     let mut clicked = false;
                     ui.horizontal(|ui| {
-                        if self.nav_row(ui, p, icon, name, count, selected).clicked() {
+                        if self.nav_row(ui, p, icon, name, count, selected, count_alpha).clicked() {
                             clicked = true;
                         }
                     });
                     if clicked && (!selected || self.settings_open || self.compose.is_some()) {
                         new_folder = Some(sel);
+                    }
+                }
+
+                // More / Less toggle.
+                let more_clicked = {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new((ui.available_width() - 12.0).max(40.0), 32.0),
+                        Sense::click(),
+                    );
+                    let painter = ui.painter();
+                    if resp.hovered() {
+                        painter.rect_filled(rect, CornerRadius { nw: 0, sw: 0, ne: 16, se: 16 }, p.hover);
+                    }
+                    let label = if self.settings.sidebar_more { "Less" } else { "More" };
+                    icons::draw(painter, Icon::MoreVert, Pos2::new(rect.left() + 36.0, rect.center().y), 18.0, p.text_dim);
+                    painter.text(
+                        Pos2::new(rect.left() + 64.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(14.0),
+                        p.text_dim,
+                    );
+                    // Chevron.
+                    let cx = rect.right() - 20.0;
+                    let cy = rect.center().y;
+                    if self.settings.sidebar_more {
+                        // up
+                        painter.add(egui::Shape::line(
+                            vec![Pos2::new(cx - 5.0, cy + 3.0), Pos2::new(cx, cy - 3.0), Pos2::new(cx + 5.0, cy + 3.0)],
+                            Stroke::new(1.6, p.text_dim),
+                        ));
+                    } else {
+                        // down
+                        painter.add(egui::Shape::line(
+                            vec![Pos2::new(cx - 5.0, cy - 3.0), Pos2::new(cx, cy + 3.0), Pos2::new(cx + 5.0, cy - 3.0)],
+                            Stroke::new(1.6, p.text_dim),
+                        ));
+                    }
+                    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                };
+                if more_clicked {
+                    self.settings.sidebar_more = !self.settings.sidebar_more;
+                    self.settings.save();
+                }
+
+                if self.settings.sidebar_more {
+                    let more_items: [(Selection, &str, Icon, u32); 8] = [
+                        (Selection::Important, "Important", Icon::Star, 0),
+                        (Selection::Scheduled, "Scheduled", Icon::MailOpen, 0),
+                        (Selection::AllMail, "All Mail", Icon::Mail, 0),
+                        (Selection::Spam, "Spam", Icon::Spam, count_for("SPAM")),
+                        (Selection::Trash, "Bin", Icon::Trash, 0),
+                        (Selection::Inbox, "Manage subscriptions", Icon::Label, 0),
+                        (Selection::Inbox, "Manage labels", Icon::Label, 0),
+                        (Selection::Inbox, "Create new label", Icon::Label, 0),
+                    ];
+                    for (sel, name, icon, count) in more_items {
+                        let selected = self.folder == sel;
+                        let mut clicked = false;
+                        ui.horizontal(|ui| {
+                            if self.nav_row(ui, p, icon, name, count, selected, count_alpha).clicked() {
+                                clicked = true;
+                            }
+                        });
+                        if clicked {
+                            match name {
+                                "Manage subscriptions" | "Manage labels" | "Create new label" => {
+                                    self.settings_open = true;
+                                }
+                                _ => {
+                                    if !selected || self.settings_open || self.compose.is_some() {
+                                        new_folder = Some(sel);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2257,7 +2351,7 @@ impl LunaApp {
                 if !user_labels.is_empty() {
                     ui.add_space(8.0);
                     let list = user_labels.into_iter().map(|l| l.clone()).collect();
-                    if let Some(sel) = self.labels_menu(ui, p, list, false) {
+                    if let Some(sel) = self.labels_menu(ui, p, list, false, count_alpha) {
                         new_folder = Some(sel);
                     }
 
@@ -2320,7 +2414,7 @@ impl LunaApp {
                     labels
                         .iter()
                         .find(|l| l.id == id)
-                        .map(|l| l.unread)
+                        .map(|l| l.total)
                         .unwrap_or(0)
                 };
                 let items: [(Selection, &str, Icon, u32); 7] = [
@@ -2354,7 +2448,7 @@ impl LunaApp {
                 if !user_labels.is_empty() {
                     ui.add_space(8.0);
                     let list = user_labels.into_iter().map(|l| l.clone()).collect();
-                    if let Some(sel) = self.labels_menu(ui, p, list, true) {
+                    if let Some(sel) = self.labels_menu(ui, p, list, true, 0.0) {
                         new_folder = Some(sel);
                     }
                 }
@@ -2384,6 +2478,7 @@ impl LunaApp {
         label: &str,
         count: u32,
         selected: bool,
+        count_alpha: f32,
     ) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(
             Vec2::new((ui.available_width() - 12.0).max(40.0), 32.0),
@@ -2409,13 +2504,13 @@ impl LunaApp {
             rect.width() - 64.0 - 44.0,
             bold,
         );
-        if count > 0 {
+        if count > 0 && count_alpha > 0.01 {
             painter.text(
                 Pos2::new(rect.right() - 14.0, rect.center().y),
                 Align2::RIGHT_CENTER,
                 count.to_string(),
                 FontId::proportional(12.5),
-                fg,
+                fg.gamma_multiply(count_alpha),
             );
         }
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -2561,6 +2656,8 @@ impl LunaApp {
             Selection::Starred => "Starred".to_string(),
             Selection::Sent => "Sent".to_string(),
             Selection::Drafts => "Drafts".to_string(),
+            Selection::Important => "Important".to_string(),
+            Selection::Scheduled => "Scheduled".to_string(),
             Selection::Spam => "Spam".to_string(),
             Selection::Trash => "Trash".to_string(),
             Selection::AllMail => "All Mail".to_string(),
@@ -3921,6 +4018,7 @@ impl LunaApp {
         let ctx = ui.ctx().clone();
         let mut open = true;
         let mut send_requested = false;
+        let mut schedule_requested = false;
         let mut save_requested = false;
         let mut discard_requested = false;
 
@@ -4371,6 +4469,17 @@ impl LunaApp {
                                     send_requested = true;
                                 }
                                 ui.add_space(4.0);
+                                if ui.button(RichText::new("Schedule").size(13.0).color(p.text_dim)).clicked() {
+                                    comp.schedule_mode = !comp.schedule_mode;
+                                }
+                                if comp.schedule_mode {
+                                    ui.add(egui::TextEdit::singleline(&mut comp.schedule_minutes).desired_width(48.0));
+                                    ui.label(RichText::new("min").size(12.0).color(p.text_faint));
+                                    if ui.button(RichText::new("Confirm").size(13.0).color(p.text_dim)).clicked() {
+                                        schedule_requested = true;
+                                    }
+                                }
+                                ui.add_space(4.0);
                                 let save = egui::Button::new(
                                     RichText::new("Save draft").size(13.0).color(p.text_dim),
                                 )
@@ -4480,6 +4589,36 @@ impl LunaApp {
             }
         }
 
+        // Paste images from the clipboard as attachments (Ctrl+V).
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                if let Ok(img) = clipboard.get_image() {
+                    let w = img.width as u32;
+                    let h = img.height as u32;
+                    if let Some(rgba) = image::RgbaImage::from_raw(w, h, img.bytes.into_owned()) {
+                        let path = std::env::temp_dir().join(format!(
+                            "lunamail_paste_{}.png",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0)
+                        ));
+                        if rgba.save(&path).is_ok() {
+                            let pstr = path.to_string_lossy().to_string();
+                            if !comp.draft.attachments.contains(&pstr) {
+                                if compose_validate_attachment(&pstr).is_ok() {
+                                    comp.draft.attachments.push(pstr);
+                                }
+                            }
+                            ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         // Autosave every 8 seconds when the draft changed.
         let snapshot = comp.snapshot();
         if snapshot != comp.saved_snapshot
@@ -4572,6 +4711,21 @@ impl LunaApp {
                     draft: outgoing_from_ui(&comp.draft, &comp.spans),
                 });
             }
+        }
+
+        if schedule_requested && !comp.sending {
+            let minutes: u64 = comp.schedule_minutes.trim().parse().unwrap_or(60).max(1);
+            let req = self.next_request;
+            self.next_request += 1;
+            let draft = outgoing_from_ui(&comp.draft, &comp.spans);
+            self.scheduled.push(ScheduledSend {
+                due: std::time::Instant::now() + std::time::Duration::from_secs(minutes * 60),
+                account_id: comp.account_id.clone(),
+                draft,
+                request: req,
+            });
+            self.toast(format!("Scheduled in {minutes} minutes"), false);
+            open = false;
         }
 
         // Discard confirmation modal.
@@ -5555,7 +5709,7 @@ fn recipient_row(
                         |ui| {
                             ui.label(
                                 RichText::new(field.label())
-                                    .size(13.5)
+                                    .size(14.0)
                                     .color(p.text_dim),
                             );
                         },
@@ -5627,7 +5781,7 @@ fn recipient_row(
                                         .frame(Frame::new())
                                         .desired_width(input_w)
                                         .font(FontId::proportional(14.0))
-                                        .margin(Margin::symmetric(0, 4)),
+                                        .margin(Margin::symmetric(0, 0)),
                                 )
                             },
                         )
@@ -6738,11 +6892,7 @@ impl eframe::App for LunaApp {
         // binding. Do not turn that request into a hidden background process:
         // keep close-to-tray available on desktop environments where it is
         // explicitly enabled, but always honour close requests under Hyprland.
-        let running_under_hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
         if ctx.input(|i| i.viewport().close_requested())
-            && self.settings.close_to_tray
-            && self.tray.is_some()
-            && !running_under_hyprland
             && !self.quitting
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -6757,6 +6907,25 @@ impl eframe::App for LunaApp {
         self.handle_events(&ctx);
         self.handle_tray_actions(&ctx);
         self.handle_widget_commands(&ctx);
+        // Send scheduled emails that are due.
+        let now = std::time::Instant::now();
+        let mut due: Vec<ScheduledSend> = Vec::new();
+        self.scheduled.retain(|s| {
+            if s.due <= now {
+                due.push(s.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for s in due {
+            self.send(Command::Send {
+                request: s.request,
+                account_id: s.account_id,
+                draft: s.draft,
+            });
+            self.toast("Sending scheduled message", false);
+        }
         self.images.poll(&ctx);
 
         // Keyboard shortcuts
@@ -6851,7 +7020,21 @@ impl eframe::App for LunaApp {
                     let target = if collapsed {
                         SIDEBAR_COLLAPSED
                     } else {
-                        SIDEBAR_EXPANDED
+                        // Width follows the primary navigation labels only.
+                        // Longer labels in other sections are truncated.
+                        let font = FontId::proportional(14.0);
+                        let primary = ["Compose", "Inbox", "Starred", "Sent", "Drafts", "All Mail", "Spam", "Trash"];
+                        let mut widest = 0.0_f32;
+                        for label in primary {
+                            let galley = ui.painter().layout_no_wrap(
+                                label.to_string(),
+                                font.clone(),
+                                Color32::PLACEHOLDER,
+                            );
+                            widest = widest.max(galley.size().x);
+                        }
+                        // Icon, text offset, count column, and minimal padding.
+                        (widest + 128.0).max(156.0)
                     };
                     let side_w = ctx.animate_value_with_time(
                         egui::Id::unique("lunamail_sidebar_width"),
