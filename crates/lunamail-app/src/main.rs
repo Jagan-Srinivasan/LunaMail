@@ -11,6 +11,8 @@ mod notify;
 mod settings;
 mod theme;
 mod tray;
+#[cfg(target_os = "linux")]
+mod wl_dnd;
 mod widget;
 mod worker;
 
@@ -19,6 +21,8 @@ use eframe::egui;
 use lunamail_core::sync::SharedState;
 use lunamail_core::Db;
 use settings::Settings;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::mpsc::unbounded_channel;
 use worker::TrayAction;
@@ -90,6 +94,17 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(i) = args.iter().position(|a| a == "--widget-action") {
+        // "Check mail" with no app running: sync right here, without opening it.
+        // Holding the instance lock also stops two checks from overlapping.
+        if args.get(i + 1).is_some_and(|a| a == "sync") {
+            if let Some(_lock) = acquire_instance_lock(&data_dir) {
+                let marker = data_dir.join("widget-checking");
+                let _ = std::fs::write(&marker, "");
+                check_mail(db);
+                let _ = std::fs::remove_file(&marker);
+                return Ok(());
+            }
+        }
         if let Err(e) = widget::queue(&db, &args[i + 1..]) {
             eprintln!("LunaMail: {e}");
         }
@@ -98,7 +113,17 @@ fn main() -> eframe::Result<()> {
 
     // Single instance: hold an OS file lock for the life of the process. The
     // lock is released automatically when the process exits or crashes.
-    let _instance_lock = match acquire_instance_lock(&data_dir) {
+    let marker = data_dir.join("widget-checking");
+    let mut lock = acquire_instance_lock(&data_dir);
+    // A widget check holds the lock briefly: wait for it (at most 30 s).
+    for _ in 0..150 {
+        if lock.is_some() || !marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        lock = acquire_instance_lock(&data_dir);
+    }
+    let _instance_lock = match lock {
         Some(lock) => lock,
         None => {
             // Another LunaMail is running. Ask it to show its window unless this
@@ -143,14 +168,23 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([760.0, 520.0])
             .with_icon((*icon).clone()),
         centered: true,
+        // Copy/cut/paste are handled by our own arboard worker. This also keeps
+        // egui-winit from creating a second Wayland data device that would take
+        // file-drop events on Hyprland.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
 
+    // Closing to tray destroys the window (Wayland cannot hide one) and this
+    // loop opens a new one later. The app itself, and its state, live on.
+    let shared: Rc<RefCell<Option<LunaApp>>> = Rc::default();
+    let slot = shared.clone();
+    let first = options.clone();
     eframe::run_native(
         "LunaMail",
-        options,
+        first,
         Box::new(move |cc| {
-            let app = LunaApp::new(
+            *slot.borrow_mut() = Some(LunaApp::new(
                 cc,
                 state,
                 settings,
@@ -161,8 +195,81 @@ fn main() -> eframe::Result<()> {
                 tray_rx,
                 start_hidden,
                 screenshot_path,
-            );
-            Ok(Box::new(app))
+            ));
+            #[cfg(target_os = "linux")]
+            wl_dnd::attach(cc);
+            Ok(Box::new(Shell(slot)))
         }),
-    )
+    )?;
+    loop {
+        // A window that closed for any reason but "to tray" ends the app.
+        if !shared.borrow().as_ref().is_some_and(|a| a.is_hidden() && !a.is_quitting()) {
+            return Ok(());
+        }
+        // No window: keep processing mail, notifications and tray actions.
+        let idle = egui::Context::default();
+        loop {
+            let mut guard = shared.borrow_mut();
+            let Some(app) = guard.as_mut() else { return Ok(()) };
+            if !app.is_hidden() {
+                break;
+            }
+            app.tick(&idle);
+            if app.is_quitting() {
+                return Ok(());
+            }
+            drop(guard);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let slot = shared.clone();
+        eframe::run_native(
+            "LunaMail",
+            options.clone(),
+            Box::new(move |cc| {
+                if let Some(app) = slot.borrow_mut().as_mut() {
+                    app.attach(cc);
+                }
+                #[cfg(target_os = "linux")]
+                wl_dnd::attach(cc);
+                Ok(Box::new(Shell(slot)))
+            }),
+        )?;
+    }
+}
+
+struct Shell(Rc<RefCell<Option<LunaApp>>>);
+
+impl eframe::App for Shell {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(app) = self.0.borrow_mut().as_mut() {
+            eframe::App::ui(app, ui, frame);
+        }
+    }
+}
+
+fn check_mail(db: Db) {
+    let settings = Settings::load();
+    let cache_days = settings.cache_days;
+    let state = SharedState::new(db);
+    let Ok(runtime) = tokio::runtime::Runtime::new() else { return };
+    widget::set_sync_status(true, None);
+    let mut error = None;
+    let mut new_mail = Vec::new();
+    runtime.block_on(async {
+        for account in state.db.accounts().unwrap_or_default() {
+            match lunamail_core::sync::sync_account(&state, &account, cache_days, |_| {}).await {
+                Ok(report) => new_mail.extend(report.new_mail),
+                Err(e) => error = Some(e),
+            }
+        }
+    });
+    widget::set_sync_status(false, error.as_deref());
+    if settings.notifications && !new_mail.is_empty() {
+        let (tx, _rx) = unbounded_channel::<TrayAction>();
+        for n in &new_mail {
+            notify::notify_mail(&n.account_id, &n.thread_id, &n.from, &n.subject, &n.snippet, tx.clone());
+        }
+        // Give the notification threads time to deliver before exiting.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }

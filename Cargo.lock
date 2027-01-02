@@ -2741,6 +2741,7 @@ dependencies = [
  "lunamail-core",
  "notify-rust",
  "open",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "scraper",
@@ -2749,6 +2750,9 @@ dependencies = [
  "tauri-winrt-notification 0.7.3",
  "tokio",
  "tray-icon",
+ "url",
+ "wayland-backend",
+ "wayland-client",
  "winreg",
 ]
 

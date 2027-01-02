@@ -11,6 +11,7 @@ Item {
     property var items: []
     property string openId: ""
     property bool syncing: false
+    property real askedAt: 0
     property string syncError: ""
     // True when the parent already draws a popout with its own header.
     property bool embedded: false
@@ -21,6 +22,7 @@ Item {
         Quickshell.execDetached(["@BIN@", "--widget-action"].concat(args))
         if (args[0] === "sync") {
             syncing = true
+            askedAt = Math.floor(Date.now() / 1000)
             syncError = ""
         }
         soon.restart()
@@ -44,7 +46,8 @@ Item {
                     const d = JSON.parse(text)
                     root.unread = d.unread || 0
                     root.items = d.items || []
-                    root.syncing = !!d.sync_running
+                    const waiting = Date.now() / 1000 - root.askedAt < 60 && !d.sync_error && (d.last_sync_completed_at || 0) < root.askedAt
+                    root.syncing = !!d.sync_running || waiting
                     root.syncError = d.sync_error || ""
                 } catch (e) { root.syncError = "Unable to load inbox" }
             }

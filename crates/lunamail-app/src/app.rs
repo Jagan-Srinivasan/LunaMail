@@ -52,6 +52,25 @@ impl Selection {
     }
 }
 
+/// One Gmail listing (a folder or a search), loaded page by page.
+
+
+#[derive(Default)]
+struct Remote {
+    key: String,
+    account: String,
+    label: Option<String>,
+    query: Option<String>,
+    rows: Vec<ThreadSummary>,
+    next: Option<String>,
+    requested: Option<String>,
+    pages: u32,
+    loading: bool,
+    refreshing: bool,
+    error: Option<String>,
+    fetched: Option<std::time::Instant>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SectionFilter {
     All,
@@ -328,6 +347,7 @@ enum FmtAction {
     Underline,
     Link,
     Bullet,
+    Numbered,
     Quote,
     Indent,
     Outdent,
@@ -340,9 +360,15 @@ struct ComposeState {
     draft: Draft,
     sending: bool,
     show_cc: bool,
+    show_bcc: bool,
     saved_snapshot: String,
     last_autosave: Instant,
     show_attach: bool,
+    /// Undo Send: when set, the message leaves at this time.
+    send_at: Option<std::time::Instant>,
+    /// Short status line for the last paste (text, image or files).
+    paste_status: Option<String>,
+    paste_status_at: Instant,
     contacts: Vec<(String, String)>,
     to_input: String,
     cc_input: String,
@@ -359,6 +385,8 @@ struct ComposeState {
     manual_save: bool,
     pending_save_snapshot: Option<String>,
     attachment_note: Option<String>,
+    /// Warning shown in a modal when an attachment is too large to add.
+    attachment_warning: Option<String>,
     last_body: String,
     schedule_mode: bool,
     schedule_minutes: String,
@@ -453,6 +481,11 @@ impl ComposeState {
 
     fn clear_input(&mut self, field: RecipientField) {
         self.set_input(field, String::new());
+    }
+
+    fn set_paste_status(&mut self, message: impl Into<String>) {
+        self.paste_status = Some(message.into());
+        self.paste_status_at = Instant::now();
     }
 
     fn has_content(&self) -> bool {
@@ -673,6 +706,13 @@ pub struct LunaApp {
     screenshot_path: Option<std::path::PathBuf>,
     frame_count: u32,
     remote_query: Option<String>,
+    remote: Remote,
+    compose_min: bool,
+    /// Other open drafts; `compose` is the one on screen.
+    parked: Vec<ComposeState>,
+    /// Commands that reverse the latest archive/delete batch, and its time.
+    undo: std::cell::RefCell<(Vec<Command>, Option<std::time::Instant>)>,
+    compose_full: bool,
     focus_search: bool,
     sidebar_collapsed: bool,
     images: html_view::ImageStore,
@@ -685,6 +725,12 @@ pub struct LunaApp {
     reader_original: Option<String>,
     /// Action waiting for a second click in the Storage card.
     storage_confirm: Option<StorageConfirm>,
+    /// Clipboard read running on the arboard worker thread.
+    clip_paste_rx: Option<std::sync::mpsc::Receiver<ClipboardRead>>,
+    /// Pasted files waiting for the compose page to add them.
+    pending_paste_files: Vec<std::path::PathBuf>,
+    /// A paste status produced outside the compose page (for example "Nothing to paste").
+    paste_status_msg: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -756,6 +802,11 @@ impl LunaApp {
             screenshot_path,
             frame_count: 0,
             remote_query: None,
+            remote: Remote::default(),
+            compose_min: false,
+            parked: Vec::new(),
+            undo: Default::default(),
+            compose_full: false,
             focus_search: false,
             sidebar_collapsed,
             images: html_view::ImageStore::new(),
@@ -765,12 +816,156 @@ impl LunaApp {
             reader_scroll: SmoothScroll::default(),
             reader_original: None,
             storage_confirm: None,
+            clip_paste_rx: None,
+            pending_paste_files: Vec::new(),
+            paste_status_msg: None,
         };
         app.reload();
         app
     }
 
+    /// Handles Ctrl+C/X/V ourselves through one arboard worker. eframe's
+    /// clipboard stays off, so egui-winit does not create a second Wayland data
+    /// device that would steal file drops on Hyprland.
+    fn handle_clipboard(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.clip_paste_rx {
+            match rx.try_recv() {
+                Ok(ClipboardRead::Files(files)) => {
+                    self.clip_paste_rx = None;
+                    if self.compose.is_some() {
+                        self.pending_paste_files.extend(files);
+                    } else {
+                        self.toast("Open a new message to attach files", true);
+                    }
+                }
+                Ok(ClipboardRead::Text(text)) => {
+                    self.clip_paste_rx = None;
+                    if let Some(files) = paths_from_pasted_text(&text) {
+                        if self.compose.is_some() {
+                            self.pending_paste_files.extend(files);
+                        } else {
+                            self.toast("Open a new message to attach files", true);
+                        }
+                    } else {
+                        ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+                    }
+                }
+                Ok(ClipboardRead::Empty) => {
+                    self.clip_paste_rx = None;
+                    self.paste_status_msg = Some("Nothing to paste".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.clip_paste_rx = None;
+                    self.paste_status_msg = Some("Could not read the clipboard".into());
+                }
+            }
+        }
+        let (copy, cut, paste) = ctx.input(|i| {
+            let (mut copy, mut cut, mut paste) = (false, false, false);
+            for e in &i.events {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = e {
+                    if modifiers.command && !modifiers.alt {
+                        match key {
+                            egui::Key::C => copy = true,
+                            egui::Key::X => cut = true,
+                            egui::Key::V => paste = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (copy, cut, paste)
+        });
+        if copy || cut {
+            ctx.input_mut(|i| {
+                i.events.push(if cut { egui::Event::Cut } else { egui::Event::Copy });
+            });
+        }
+        if paste && self.clip_paste_rx.is_none() {
+            self.clip_paste_rx = Some(request_clipboard_read(ctx));
+        }
+    }
+
+    /// Sends text copied inside the app to the OS clipboard.
+    fn flush_clipboard_output(ctx: &Context) {
+        let mut copied: Vec<String> = Vec::new();
+        ctx.output_mut(|o| {
+            o.commands.retain(|cmd| {
+                if let egui::OutputCommand::CopyText(text) = cmd {
+                    copied.push(text.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        });
+        for text in copied {
+            clipboard_write(text);
+        }
+    }
+
+    fn remember_undo(&self, command: &Command) {
+        let inverse = match command {
+            Command::Archive { account_id, thread_id }
+                if self.state.db.thread_labels(account_id, thread_id)
+                    .is_ok_and(|l| l.iter().any(|l| l == "INBOX")) =>
+            {
+                Command::ChangeLabel {
+                    account_id: account_id.clone(),
+                    thread_id: thread_id.clone(),
+                    label_id: "INBOX".into(),
+                    add: true,
+                }
+            }
+            Command::Trash { account_id, thread_id } => Command::Untrash {
+                account_id: account_id.clone(),
+                thread_id: thread_id.clone(),
+            },
+            _ => return,
+        };
+        let mut undo = self.undo.borrow_mut();
+        // Commands sent within the same instant belong to one bulk action.
+        if undo.1.map_or(true, |t| t.elapsed().as_millis() > 500) {
+            undo.0.clear();
+        }
+        undo.0.push(inverse);
+        undo.1 = Some(std::time::Instant::now());
+    }
+
+    /// Gmail-style "Undo" bar, bottom left, for eight seconds.
+    fn ui_undo_bar(&mut self, ctx: &Context) {
+        let count = {
+            let undo = self.undo.borrow();
+            match undo.1 {
+                Some(t) if t.elapsed().as_secs() < 8 => undo.0.len(),
+                _ => return,
+            }
+        };
+        let mut clicked = false;
+        egui::Area::new(egui::Id::unique("lunamail_undo_bar"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(20.0, -20.0))
+            .show(ctx, |ui| {
+                Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{count} conversation(s) moved"));
+                        clicked = ui.button("Undo").clicked();
+                    });
+                });
+            });
+        if clicked {
+            let commands = std::mem::take(&mut *self.undo.borrow_mut()).0;
+            for command in commands {
+                self.send(command);
+            }
+            self.needs_refresh = true;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
     fn send(&self, cmd: Command) {
+        self.remember_undo(&cmd);
         let _ = self.cmd.send(cmd);
     }
 
@@ -794,7 +989,7 @@ impl LunaApp {
         self.folder = self.search_opts.scope.selection();
         self.checked.clear();
         self.needs_refresh = true;
-        self.send(Command::Search { query: q });
+        self.remote = Remote::default();
     }
 
     /// Gmail-style "Show search options" panel opened from the sliders icon.
@@ -1039,6 +1234,75 @@ impl LunaApp {
         }
     }
 
+    pub fn tick(&mut self, ctx: &Context) {
+        let mut outgoing = Vec::new();
+        for comp in &mut self.parked {
+            if comp.send_at.is_some_and(|at| at <= std::time::Instant::now()) {
+                comp.send_at = None;
+                outgoing.push(Command::Send {
+                    request: comp.request,
+                    account_id: comp.account_id.clone(),
+                    draft: outgoing_from_ui(&comp.draft, &comp.spans),
+                });
+            }
+        }
+        for command in outgoing {
+            self.send(command);
+        }
+        if let Some(comp) = &mut self.compose {
+            if comp.send_at.is_some_and(|at| at <= std::time::Instant::now()) {
+                comp.send_at = None;
+                let command = Command::Send {
+                    request: comp.request,
+                    account_id: comp.account_id.clone(),
+                    draft: outgoing_from_ui(&comp.draft, &comp.spans),
+                };
+                self.send(command);
+            } else if comp.send_at.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+        self.handle_events(ctx);
+        self.handle_tray_actions(ctx);
+        self.handle_widget_commands(ctx);
+        // Send scheduled emails that are due.
+        let now = std::time::Instant::now();
+        let mut due: Vec<ScheduledSend> = Vec::new();
+        self.scheduled.retain(|s| {
+            if s.due <= now {
+                due.push(s.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for s in due {
+            self.send(Command::Send {
+                request: s.request,
+                account_id: s.account_id,
+                draft: s.draft,
+            });
+            self.toast("Sending scheduled message", false);
+        }
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting
+    }
+
+    /// Rebind to a new window: textures belong to the old egui context.
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
+        theme::load_fonts(&cc.egui_ctx);
+        self.last_theme_key = None;
+        self.logo_tex = None;
+        self.images = html_view::ImageStore::new();
+        self.avatars = crate::avatars::AvatarStore::new();
+    }
+
     fn show_window(&mut self, ctx: &Context) {
         self.hidden = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -1047,6 +1311,20 @@ impl LunaApp {
     }
 
     /// Reloads accounts, labels, threads and unread counts from the local cache.
+    fn fetch_page(&mut self, page: Option<String>) {
+        self.remote.loading = true;
+        self.remote.error = None;
+        self.remote.requested = page.clone();
+        let r = &self.remote;
+        self.send(Command::List {
+            key: r.key.clone(),
+            account_id: r.account.clone(),
+            label: r.label.clone(),
+            query: r.query.clone(),
+            page,
+        });
+    }
+
     fn reload(&mut self) {
         self.accounts = self.state.db.accounts().unwrap_or_default();
         if self.active_account.is_none()
@@ -1077,7 +1355,7 @@ impl LunaApp {
         } else {
             Some(self.search.trim().to_string())
         };
-        self.threads = self
+        let mut cached: Vec<ThreadSummary> = self
             .active_account
             .as_deref()
             .and_then(|id| {
@@ -1087,9 +1365,60 @@ impl LunaApp {
                     .ok()
             })
             .unwrap_or_default();
+        // Gmail is the source of truth for search results and folder membership.
+        // The cache is shown only until the first page arrives (or when offline).
+        let wanted = match (&self.active_account, self.folder.label_id()) {
+            (Some(_), _) if remote_active && searching => {
+                let mut q = remote_query.clone();
+                if !q.contains("in:") && !q.contains("label:") {
+                    q.push_str(" in:anywhere");
+                }
+                Some((None, Some(q)))
+            }
+            (Some(_), label) if !searching && label != Some("SCHEDULED") => {
+                Some((label.map(str::to_string), None))
+            }
+            _ => None,
+        };
+        let mut from_gmail = false;
+        if let (Some((label, query)), Some(account)) = (wanted, self.active_account.clone()) {
+            let key = format!("{account}|{label:?}|{query:?}");
+            let stale = self.remote.pages <= 1
+                && self.remote.fetched.is_some_and(|t| t.elapsed().as_secs() > 60);
+            if self.remote.key != key {
+                self.remote = Remote { key, account, label, query, ..Remote::default() };
+                self.fetch_page(None);
+            } else if stale && !self.remote.loading {
+                self.remote.refreshing = true;
+                self.fetch_page(None);
+            }
+            if self.remote.pages > 0 {
+                from_gmail = true;
+                // New mail that synced after the listing was fetched.
+                let newest = self.remote.rows.iter().map(|t| t.date).max().unwrap_or(0);
+                cached.retain(|t| {
+                    (!searching) && t.date > newest
+                        && self.remote.rows.iter().all(|r| r.id != t.id)
+                });
+                for row in &self.remote.rows {
+                    // Prefer the cached copy: it reflects local actions at once.
+                    let row = self.state.db.thread_detail(&row.account_id, &row.id)
+                        .ok().flatten().map_or_else(|| row.clone(), |d| d.summary);
+                    let keep = self.remote.label.as_ref().map_or(true, |l| row.label_ids.contains(l));
+                    if keep {
+                        cached.push(row);
+                    }
+                }
+                cached.sort_by_key(|t| std::cmp::Reverse(t.date));
+            }
+        } else {
+            self.remote = Remote::default();
+        }
+        self.threads = cached;
         let week_ago = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64 - 7 * 86_400_000);
-        if searching {
+        // Gmail already applied the query; do not filter its results again.
+        if searching && !from_gmail {
             let opts = self.search_opts.clone();
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1236,7 +1565,27 @@ impl LunaApp {
         }
     }
 
+    fn park_compose(&mut self) {
+        let Some(mut comp) = self.compose.take() else { return };
+        if !comp.has_content() && !comp.sending {
+            return;
+        }
+        let snapshot = comp.snapshot();
+        if !comp.sending && snapshot != comp.saved_snapshot {
+            comp.saving_draft = true;
+            comp.pending_save_snapshot = Some(snapshot);
+            self.send(Command::SaveDraft {
+                request: comp.request,
+                account_id: comp.account_id.clone(),
+                draft: outgoing_from_ui(&comp.draft, &comp.spans),
+            });
+        }
+        self.parked.push(comp);
+    }
+
     fn open_compose(&mut self, draft: Draft, account_id: String) {
+        self.compose_min = false;
+        self.park_compose();
         let request = self.next_request;
         self.next_request += 1;
         let mut draft = draft;
@@ -1259,9 +1608,13 @@ impl LunaApp {
             draft,
             sending: false,
             show_cc: false,
+            show_bcc: false,
             saved_snapshot: String::new(),
             last_autosave: Instant::now(),
             show_attach: false,
+            send_at: None,
+            paste_status: None,
+            paste_status_at: Instant::now(),
             to_input: String::new(),
             cc_input: String::new(),
             bcc_input: String::new(),
@@ -1277,14 +1630,14 @@ impl LunaApp {
             manual_save: false,
             pending_save_snapshot: None,
             attachment_note: None,
+            attachment_warning: None,
             last_body: String::new(),
             schedule_mode: false,
             schedule_minutes: String::from("60"),
         };
         state.last_body = state.draft.body.clone();
-        if !state.draft.cc.is_empty() || !state.draft.bcc.is_empty() {
-            state.show_cc = true;
-        }
+        state.show_cc = !state.draft.cc.is_empty();
+        state.show_bcc = !state.draft.bcc.is_empty();
         state.saved_snapshot = state.snapshot();
         self.compose = Some(state);
     }
@@ -1301,6 +1654,17 @@ impl LunaApp {
 
     fn handle_events(&mut self, ctx: &Context) {
         while let Ok(event) = self.events.try_recv() {
+            // Apply send and save results to a parked draft by swapping it in.
+            let request = match &event {
+                Event::Sent { request, .. } | Event::SentFailed { request } | Event::DraftSaved { request, .. } => Some(*request),
+                _ => None,
+            };
+            let parked = request.and_then(|r| self.parked.iter().position(|c| c.request == r));
+            let mut active = None;
+            if let Some(i) = parked {
+                let comp = self.parked.remove(i);
+                active = self.compose.replace(comp);
+            }
             match event {
                 Event::SignInStatus(msg) => {
                     self.login = LoginState::Waiting(msg);
@@ -1459,12 +1823,43 @@ impl LunaApp {
                     }
                     self.needs_refresh = true;
                 }
+                Event::Listed { key, result } => {
+                    if key != self.remote.key {
+                        continue;
+                    }
+                    self.remote.loading = false;
+                    let refreshing = std::mem::take(&mut self.remote.refreshing);
+                    self.remote.fetched = Some(std::time::Instant::now());
+                    match result {
+                        Ok((rows, next)) => {
+                            if refreshing || self.remote.requested.is_none() {
+                                self.remote.rows.clear();
+                                self.remote.pages = 0;
+                            }
+                            for row in rows {
+                                if self.remote.rows.iter().all(|r| r.id != row.id) {
+                                    self.remote.rows.push(row);
+                                }
+                            }
+                            self.remote.next = next;
+                            self.remote.pages += 1;
+                        }
+                        Err(e) => self.remote.error = Some(e),
+                    }
+                    self.needs_refresh = true;
+                }
                 Event::AttachmentOpened { ok, message, .. } => {
                     self.toast(message, !ok);
                 }
                 Event::Toast { message, error } => {
                     self.toast(message, error);
                 }
+            }
+            if parked.is_some() {
+                if let Some(comp) = self.compose.take() {
+                    self.parked.push(comp);
+                }
+                self.compose = active;
             }
         }
 
@@ -2320,10 +2715,8 @@ impl LunaApp {
                         (Selection::Important, "Important", Icon::Star, 0),
                         (Selection::Scheduled, "Scheduled", Icon::MailOpen, 0),
                         (Selection::Trash, "Bin", Icon::Trash, 0),
-                        (Selection::Inbox, "Manage subscriptions", Icon::Label, 0),
                     ];
                     if has_custom_labels {
-                        more_items.push((Selection::Inbox, "Manage labels", Icon::Label, 0));
                         more_items.push((Selection::Inbox, "Create new label", Icon::Label, 0));
                     }
                     for (sel, name, icon, count) in more_items {
@@ -2579,15 +2972,11 @@ impl LunaApp {
             let filter_label = format!("Filter: {}", self.section_filter.label());
             let resp = if icon_only {
                 let active = self.settings.reading_pane;
-                let (rect, rp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                let (rect, rp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
                 if active {
-                    ui.painter().rect_filled(
-                        rect.shrink(1.0),
-                        CornerRadius::same(14),
-                        p.accent_soft,
-                    );
+                    ui.painter().circle_filled(rect.center(), 17.0, p.accent_soft);
                 } else if rp.hovered() {
-                    ui.painter().circle_filled(rect.center(), 15.0, p.hover);
+                    ui.painter().circle_filled(rect.center(), 17.0, p.hover);
                 }
                 icons::draw(
                     ui.painter(),
@@ -2604,7 +2993,6 @@ impl LunaApp {
                     self.settings.reading_pane = !self.settings.reading_pane;
                     self.settings.save();
                 }
-                ui.add_space(2.0);
                 icon_button(ui, p, Icon::Filter)
                     .on_hover_text(filter_label)
             } else {
@@ -2656,6 +3044,7 @@ impl LunaApp {
     }
 
     fn ui_list(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.spacing_mut().item_spacing.y = 4.0;
         let title = match &self.folder {
             Selection::Inbox => "Inbox".to_string(),
             Selection::Starred => "Starred".to_string(),
@@ -2674,7 +3063,7 @@ impl LunaApp {
                 .unwrap_or_else(|| "Label".into()),
         };
         let active_query = self.composed_query();
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space(14.0);
             let heading = if active_query.is_empty() {
@@ -2815,7 +3204,7 @@ impl LunaApp {
             // Keep every toolbar control on one line. In a narrow pane the
             // right-side controls become icons instead of text labels.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(if compact_toolbar { 4.0 } else { 6.0 });
+                ui.add_space(if compact_toolbar { 2.0 } else { 4.0 });
                 self.toolbar_right_controls(ui, p, searching, true, compact_toolbar);
             });
         });
@@ -2825,6 +3214,7 @@ impl LunaApp {
         let show_from = !searching && matches!(self.section_filter, SectionFilter::From);
         let show_to = !searching && matches!(self.section_filter, SectionFilter::To);
         if show_from || show_to {
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
                 let mut changed = false;
@@ -2858,7 +3248,7 @@ impl LunaApp {
                 }
             });
         }
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         divider(ui, p, 0.0);
 
         // Take the list out so each frame does not clone every thread while scrolling.
@@ -2917,7 +3307,13 @@ impl LunaApp {
         if let Some(offset) = self.inbox_scroll.applied_offset() {
             inbox_area = inbox_area.vertical_scroll_offset(offset);
         }
-        let inbox_out = inbox_area.show_rows(ui, row_h, threads.len(), |ui, range| {
+        let mut at_end = false;
+        let inbox_out = inbox_area.show_rows(ui, row_h, threads.len() + 1, |ui, range| {
+                // The extra last row is the Gmail paging status.
+                if range.end > threads.len() {
+                    at_end = true;
+                }
+                let range = range.start.min(threads.len())..range.end.min(threads.len());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for t in &threads[range] {
                     let selected = self.selected_id.as_deref() == Some(t.id.as_str());
@@ -3110,6 +3506,19 @@ impl LunaApp {
                     }
                 }
             });
+        if self.remote.loading {
+            ui.label(RichText::new("Loading from Gmail…").size(12.0).color(p.text_faint));
+        } else if let Some(err) = self.remote.error.clone() {
+            ui.label(RichText::new(format!("Gmail: {err}")).size(12.0).color(p.text_dim));
+            if ui.button("Retry").clicked() {
+                let page = self.remote.requested.clone();
+                self.fetch_page(page);
+            }
+        } else if at_end {
+            if let Some(next) = self.remote.next.clone() {
+                self.fetch_page(Some(next));
+            }
+        }
         self.inbox_scroll.finish(
             inbox_out.state.clamped_offset().y,
             inbox_out.content_size.y,
@@ -4021,6 +4430,33 @@ impl LunaApp {
     fn ui_compose_page(&mut self, ui: &mut Ui, p: &Palette) {
         let Some(mut comp) = self.compose.take() else { return };
         let ctx = ui.ctx().clone();
+        // Add files and images from the app-level clipboard worker.
+        let pasted_files = std::mem::take(&mut self.pending_paste_files);
+        if !pasted_files.is_empty() {
+            let single_image =
+                pasted_files.len() == 1 && is_image(&pasted_files[0].to_string_lossy());
+            let before = comp.draft.attachments.len();
+            let had_warning = comp.attachment_warning.is_some();
+            compose_add_attachments(&mut comp, pasted_files);
+            let added = comp.draft.attachments.len() - before;
+            let rejected = had_warning || comp.attachment_warning.is_some();
+            let message = if added == 0 && rejected {
+                "File not added: over Gmail's 25 MB limit".to_string()
+            } else if added == 0 {
+                "No new files pasted".to_string()
+            } else if single_image && added == 1 {
+                "Image pasted".to_string()
+            } else if added == 1 {
+                "1 file pasted".to_string()
+            } else {
+                format!("{added} files pasted")
+            };
+            comp.set_paste_status(message);
+        }
+        if let Some(msg) = self.paste_status_msg.take() {
+            comp.set_paste_status(msg);
+        }
+        let clipboard_busy = self.clip_paste_rx.is_some();
         let mut open = true;
         let mut send_requested = false;
         let mut schedule_requested = false;
@@ -4030,18 +4466,21 @@ impl LunaApp {
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
         let compact = avail_w < 680.0;
-        let outer_pad = if compact { 8.0 } else { 24.0 };
+        let outer_pad = 0.0_f32;
         let card_w = (avail_w - outer_pad * 2.0).clamp(300.0, 900.0);
         let card_h = (avail_h - outer_pad * 2.0).max(360.0);
-        let pad_x = if compact { 14.0 } else { 24.0 };
-        let footer_h = 62.0;
-        let toolbar_h = 46.0;
+        let pad_x = if avail_w < 520.0 { 16.0 } else { 24.0 };
+        let header_h = 48.0;
+        let footer_h = 56.0;
+        let toolbar_h = 48.0;
+        let schedule_h = if comp.schedule_mode { 40.0 } else { 0.0 };
+        let label_w = 64.0;
         let attach_reserved = if comp.draft.attachments.is_empty() {
             0.0
-        } else if comp.draft.attachments.len() <= 2 {
-            62.0
+        } else if comp.draft.attachments.iter().any(|a| is_image(a)) {
+            136.0
         } else {
-            104.0
+            62.0
         };
         let top_gap = if avail_h > card_h + outer_pad * 2.0 {
             outer_pad + (avail_h - card_h - outer_pad * 2.0) * 0.5
@@ -4068,7 +4507,7 @@ impl LunaApp {
             Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, with_alpha(p.border, 220)))
-                .corner_radius(CornerRadius::same(if compact { 14 } else { 18 }))
+                .corner_radius(CornerRadius::same(14))
                 .shadow(p.shadow)
                 .inner_margin(Margin::ZERO)
                 .show(ui, |ui| {
@@ -4077,21 +4516,55 @@ impl LunaApp {
                         ui.set_height(card_h);
                         let content_top = ui.cursor().top();
 
-                        // Header: "New message" on the left, close on the right.
+                        // Header: tonal strip with the app mark, title and window controls.
+                        let header_rect = egui::Rect::from_min_size(
+                            ui.cursor().min,
+                            Vec2::new(card_w, header_h),
+                        );
+                        ui.painter().rect_filled(
+                            header_rect,
+                            CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 },
+                            p.surface_alt,
+                        );
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                Pos2::new(header_rect.left(), header_rect.bottom() - 1.0),
+                                header_rect.max,
+                            ),
+                            0.0,
+                            with_alpha(p.border, 150),
+                        );
                         ui.allocate_ui_with_layout(
-                            Vec2::new(card_w, 54.0),
+                            Vec2::new(card_w, header_h),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.set_min_size(Vec2::new(card_w, 54.0));
-                                ui.add_space(pad_x);
+                                ui.set_min_size(Vec2::new(card_w, header_h));
+                                ui.add_space(pad_x - 4.0);
+                                let (mark, _) = ui.allocate_exact_size(
+                                    Vec2::splat(26.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    mark,
+                                    CornerRadius::same(7),
+                                    p.accent,
+                                );
+                                icons::draw(
+                                    ui.painter(),
+                                    Icon::Mail,
+                                    mark.center(),
+                                    15.0,
+                                    p.on_accent,
+                                );
+                                ui.add_space(8.0);
                                 ui.label(
                                     RichText::new("New message")
-                                        .size(if compact { 15.5 } else { 16.5 })
+                                        .size(15.5)
                                         .strong()
                                         .color(p.text),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.add_space(pad_x - 6.0);
+                                    ui.add_space(pad_x - 8.0);
                                     if icon_button(ui, p, Icon::Close)
                                         .on_hover_text("Save and close (Esc)")
                                         .clicked()
@@ -4100,44 +4573,77 @@ impl LunaApp {
                                             open = false;
                                         }
                                     }
+                                    if icon_button(ui, p, Icon::PopOut)
+                                        .on_hover_text(if self.compose_full {
+                                            "Restore size"
+                                        } else {
+                                            "Pop out"
+                                        })
+                                        .clicked()
+                                    {
+                                        self.compose_full = !self.compose_full;
+                                    }
+                                    if icon_button(ui, p, Icon::Minimize)
+                                        .on_hover_text("Minimise")
+                                        .clicked()
+                                    {
+                                        self.compose_min = true;
+                                    }
                                 });
                             },
                         );
-                        divider(ui, p, 0.0);
+                        ui.add_space(10.0);
 
                         // Recipient section: To, optional Cc/Bcc.
                         let remote_pictures = self.settings.sender_pictures;
-                        recipient_row(ui, p, &mut comp, &mut self.avatars, remote_pictures, RecipientField::To, pad_x, compact);
+                        recipient_row(ui, p, &mut comp, &mut self.avatars, &self.accounts, remote_pictures, RecipientField::To, pad_x, compact);
                         if comp.show_cc {
-                            recipient_row(ui, p, &mut comp, &mut self.avatars, remote_pictures, RecipientField::Cc, pad_x, compact);
-                            recipient_row(ui, p, &mut comp, &mut self.avatars, remote_pictures, RecipientField::Bcc, pad_x, compact);
+                            recipient_row(ui, p, &mut comp, &mut self.avatars, &self.accounts, remote_pictures, RecipientField::Cc, pad_x, compact);
                         }
-                        divider(ui, p, pad_x);
+                        if comp.show_bcc {
+                            recipient_row(ui, p, &mut comp, &mut self.avatars, &self.accounts, remote_pictures, RecipientField::Bcc, pad_x, compact);
+                        }
+                        ui.add_space(4.0);
+                        hairline(ui, p, pad_x);
 
-                        // Subject: borderless and integrated into the card.
+                        // Subject: label centered on the same line as the input.
                         ui.allocate_ui_with_layout(
-                            Vec2::new(card_w, 46.0),
+                            Vec2::new(card_w, 40.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.set_min_size(Vec2::new(card_w, 46.0));
+                                ui.set_min_width(card_w);
                                 ui.add_space(pad_x);
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                field_label(ui, "Subject", p.text_dim, label_w, 40.0);
+                                let subject_w =
+                                    (card_w - pad_x * 2.0 - label_w).max(100.0);
                                 ui.add(
                                     TextEdit::singleline(&mut comp.draft.subject)
                                         .id(egui::Id::unique("compose_subject"))
                                         .hint_text(
-                                            RichText::new("Add a subject").color(p.text_faint),
+                                            RichText::new("Subject").color(p.text_faint),
                                         )
                                         .frame(Frame::new())
-                                        .desired_width((card_w - pad_x * 2.0).max(100.0))
+                                        .desired_width(subject_w)
+                                        .min_size(Vec2::new(subject_w, 38.0))
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        // Lines up with the text inside the To box.
+                                        .margin(Margin::symmetric(12, 0))
                                         .font(FontId::proportional(14.5)),
                                 );
                             },
                         );
-                        divider(ui, p, pad_x);
+                        hairline(ui, p, pad_x);
 
                         // Message editor: grows with the content inside a scroll area.
                         let used_h = ui.cursor().top() - content_top;
-                        let body_h = (card_h - used_h - footer_h - toolbar_h - attach_reserved - 10.0)
+                        let body_h = (card_h
+                            - used_h
+                            - footer_h
+                            - toolbar_h
+                            - schedule_h
+                            - attach_reserved
+                            - 16.0)
                             .max(110.0);
                         ScrollArea::vertical()
                             .id_salt("compose_body_scroll")
@@ -4167,7 +4673,7 @@ impl LunaApp {
                                     let output = TextEdit::multiline(&mut comp.draft.body)
                                         .id(egui::Id::unique("compose_body_edit"))
                                         .hint_text(
-                                            RichText::new("Write your message")
+                                            RichText::new("Write your message…")
                                                 .color(p.text_faint),
                                         )
                                         .frame(Frame::new())
@@ -4177,6 +4683,20 @@ impl LunaApp {
                                         .font(FontId::proportional(14.5))
                                         .layouter(&mut layouter)
                                         .show(ui);
+                                    let pasted_chars = ui.ctx().input(|i| {
+                                        i.events
+                                            .iter()
+                                            .filter_map(|e| match e {
+                                                egui::Event::Paste(t) => Some(t.chars().count()),
+                                                _ => None,
+                                            })
+                                            .sum::<usize>()
+                                    });
+                                    if pasted_chars > 0 {
+                                        comp.set_paste_status(format!(
+                                            "Text pasted ({pasted_chars} characters)"
+                                        ));
+                                    }
                                     if output.response.changed() {
                                         let old = comp.last_body.clone();
                                         compose::adjust_spans(
@@ -4224,53 +4744,83 @@ impl LunaApp {
                                 );
                             });
                         }
+                        // Paste status: busy spinner, then the last result for a few seconds.
+                        if clipboard_busy {
+                            ui.horizontal(|ui| {
+                                ui.add_space(pad_x);
+                                ui.add(egui::Spinner::new().size(11.0).color(p.accent));
+                                ui.label(
+                                    RichText::new("Reading clipboard…")
+                                        .size(11.5)
+                                        .color(p.text_dim),
+                                );
+                            });
+                            ui.ctx().request_repaint_after(Duration::from_millis(100));
+                        } else if let Some(status) = comp.paste_status.clone() {
+                            if comp.paste_status_at.elapsed() > Duration::from_secs(6) {
+                                comp.paste_status = None;
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(pad_x);
+                                    ui.label(
+                                        RichText::new(status)
+                                            .size(11.5)
+                                            .color(p.text_dim),
+                                    );
+                                });
+                                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                            }
+                        }
 
                         // Link editor shown below the toolbar when adding a link.
                         let mut link_apply = false;
                         let mut link_remove = false;
                         let mut link_cancel = false;
                         if let Some((start, end, url)) = comp.link_prompt.clone() {
-                            Frame::new()
-                                .fill(p.surface_alt)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("URL")
-                                                .size(12.0)
-                                                .color(p.text_dim),
-                                        );
-                                        let mut edited = url.clone();
-                                        let resp = ui.add(
-                                            TextEdit::singleline(&mut edited)
-                                                .id(egui::Id::unique("compose_link_url"))
-                                                .hint_text(
-                                                    RichText::new("https://example.com")
-                                                        .color(p.text_faint),
-                                                )
-                                                .desired_width((card_w - 250.0).clamp(120.0, 360.0))
-                                                .font(FontId::proportional(13.0)),
-                                        );
-                                        if resp.changed() {
-                                            comp.link_prompt =
-                                                Some((start, end, edited.clone()));
-                                        }
-                                        if ui.add(text_button("Apply", p, true)).clicked() {
-                                            if let Some((_, _, current)) = &comp.link_prompt {
+                            ui.horizontal(|ui| {
+                                ui.add_space(pad_x);
+                                Frame::new()
+                                    .fill(p.surface_alt)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("URL")
+                                                    .size(12.0)
+                                                    .color(p.text_dim),
+                                            );
+                                            let mut edited = url.clone();
+                                            let resp = ui.add(
+                                                TextEdit::singleline(&mut edited)
+                                                    .id(egui::Id::unique("compose_link_url"))
+                                                    .hint_text(
+                                                        RichText::new("https://example.com")
+                                                            .color(p.text_faint),
+                                                    )
+                                                    .desired_width((card_w - 300.0).clamp(110.0, 340.0))
+                                                    .font(FontId::proportional(13.0)),
+                                            );
+                                            if resp.changed() {
                                                 comp.link_prompt =
-                                                    Some((start, end, current.clone()));
+                                                    Some((start, end, edited.clone()));
                                             }
-                                            link_apply = true;
-                                        }
-                                        if ui.add(text_button("Remove", p, false)).clicked() {
-                                            link_remove = true;
-                                        }
-                                        if ui.add(text_button("Cancel", p, false)).clicked() {
-                                            link_cancel = true;
-                                        }
+                                            if ui.add(text_button("Apply", p, true)).clicked() {
+                                                if let Some((_, _, current)) = &comp.link_prompt {
+                                                    comp.link_prompt =
+                                                        Some((start, end, current.clone()));
+                                                }
+                                                link_apply = true;
+                                            }
+                                            if ui.add(text_button("Remove", p, false)).clicked() {
+                                                link_remove = true;
+                                            }
+                                            if ui.add(text_button("Cancel", p, false)).clicked() {
+                                                link_cancel = true;
+                                            }
+                                        });
                                     });
-                                });
+                            });
                             ui.add_space(4.0);
                         }
                         let text_len = comp.draft.body.chars().count();
@@ -4307,137 +4857,183 @@ impl LunaApp {
                         let underline_on = compose::is_underline_at(&comp.spans, active_pos);
                         let mut fmt_action: Option<FmtAction> = None;
                         let mut insert_emoji: Option<&'static str> = None;
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add_space(pad_x);
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            if fmt_button(ui, p, "B", true, false, false, bold_on, "Bold")
-                                .clicked()
-                            {
-                                fmt_action = Some(FmtAction::Bold);
-                            }
-                            if fmt_button(ui, p, "I", false, true, false, italic_on, "Italic")
-                                .clicked()
-                            {
-                                fmt_action = Some(FmtAction::Italic);
-                            }
-                            if fmt_button(
-                                ui,
-                                p,
-                                "U",
-                                false,
-                                false,
-                                true,
-                                underline_on,
-                                "Underline",
-                            )
-                            .clicked()
-                            {
-                                fmt_action = Some(FmtAction::Underline);
-                            }
-                            if text_tool_button(ui, p, "Link", false, "Insert link (select text)")
-                                .clicked()
-                            {
-                                fmt_action = Some(FmtAction::Link);
-                            }
-                            if text_tool_button(
-                                ui,
-                                p,
-                                "• List",
-                                false,
-                                "Bulleted list",
-                            )
-                            .clicked()
-                            {
-                                fmt_action = Some(FmtAction::Bullet);
-                            }
-                            if text_tool_button(ui, p, "> Quote", false, "Quote")
-                                .clicked()
-                            {
-                                fmt_action = Some(FmtAction::Quote);
-                            }
-                            if !compact {
-                                if text_tool_button(ui, p, "Indent", false, "Increase indent")
-                                    .clicked()
-                                {
-                                    fmt_action = Some(FmtAction::Indent);
-                                }
-                                if text_tool_button(
-                                    ui,
-                                    p,
-                                    "Outdent",
-                                    false,
-                                    "Decrease indent",
-                                )
-                                .clicked()
-                                {
-                                    fmt_action = Some(FmtAction::Outdent);
-                                }
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(pad_x - 4.0);
-                                let smile = ui
-                                    .add(
-                                        egui::Button::new("")
-                                            .frame(false)
-                                            .min_size(Vec2::splat(30.0)),
-                                    );
-                                let smile_rect = smile.rect;
-                                icons::draw(
-                                    ui.painter(),
-                                    Icon::Smile,
-                                    smile_rect.center(),
-                                    18.0,
-                                    if smile.hovered() { p.text } else { p.text_dim },
-                                );
-                                let smile = smile.on_hover_cursor(CursorIcon::PointingHand);
-                                egui::Popup::menu(&smile).show(|ui| {
-                                    ui.set_width(296.0);
-                                    ui.spacing_mut().item_spacing.y = 6.0;
-                                    for (title, emojis) in EMOJI_GROUPS {
-                                        ui.label(
-                                            RichText::new(*title)
-                                                .size(11.5)
-                                                .color(p.text_faint),
+                            let bar_w = (card_w - pad_x * 2.0).max(140.0);
+                            Frame::new()
+                                .fill(p.surface_alt)
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(6, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(bar_w - 12.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        let sep = |ui: &mut Ui| {
+                                            ui.add_space(3.0);
+                                            let (r, _) = ui.allocate_exact_size(
+                                                Vec2::new(1.0, 18.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                r,
+                                                0.0,
+                                                with_alpha(p.border, 190),
+                                            );
+                                            ui.add_space(3.0);
+                                        };
+                                        if fmt_button(ui, p, "B", true, false, false, bold_on, "Bold")
+                                            .clicked()
+                                        {
+                                            fmt_action = Some(FmtAction::Bold);
+                                        }
+                                        if fmt_button(ui, p, "I", false, true, false, italic_on, "Italic")
+                                            .clicked()
+                                        {
+                                            fmt_action = Some(FmtAction::Italic);
+                                        }
+                                        if fmt_button(
+                                            ui,
+                                            p,
+                                            "U",
+                                            false,
+                                            false,
+                                            true,
+                                            underline_on,
+                                            "Underline",
+                                        )
+                                        .clicked()
+                                        {
+                                            fmt_action = Some(FmtAction::Underline);
+                                        }
+                                        sep(ui);
+                                        if icon_tool_button(
+                                            ui,
+                                            p,
+                                            Icon::Link,
+                                            false,
+                                            true,
+                                            "Insert link (select text)",
+                                        )
+                                        .clicked()
+                                        {
+                                            fmt_action = Some(FmtAction::Link);
+                                        }
+                                        sep(ui);
+                                        if icon_tool_button(
+                                            ui,
+                                            p,
+                                            Icon::ListBullet,
+                                            false,
+                                            true,
+                                            "Bulleted list",
+                                        )
+                                        .clicked()
+                                        {
+                                            fmt_action = Some(FmtAction::Bullet);
+                                        }
+                                        if icon_tool_button(
+                                            ui,
+                                            p,
+                                            Icon::ListNumbered,
+                                            false,
+                                            true,
+                                            "Numbered list",
+                                        )
+                                        .clicked()
+                                        {
+                                            fmt_action = Some(FmtAction::Numbered);
+                                        }
+                                        if icon_tool_button(ui, p, Icon::Quote, false, true, "Quote")
+                                            .clicked()
+                                        {
+                                            fmt_action = Some(FmtAction::Quote);
+                                        }
+                                        sep(ui);
+                                        if icon_tool_button(
+                                            ui,
+                                            p,
+                                            Icon::Indent,
+                                            false,
+                                            true,
+                                            "Increase indent",
+                                        )
+                                        .clicked()
+                                        {
+                                            fmt_action = Some(FmtAction::Indent);
+                                        }
+                                        if icon_tool_button(
+                                            ui,
+                                            p,
+                                            Icon::Outdent,
+                                            false,
+                                            true,
+                                            "Decrease indent",
+                                        )
+                                        .clicked()
+                                        {
+                                            fmt_action = Some(FmtAction::Outdent);
+                                        }
+                                        sep(ui);
+                                        let smile = icon_tool_button(
+                                            ui,
+                                            p,
+                                            Icon::Smile,
+                                            false,
+                                            true,
+                                            "Emoji",
                                         );
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                            for emoji in *emojis {
-                                                let b = egui::Button::new(
-                                                    RichText::new(*emoji).size(18.0),
-                                                )
-                                                .frame(false)
-                                                .min_size(Vec2::splat(30.0));
-                                                if ui
-                                                    .add(b)
-                                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                                    .clicked()
-                                                {
-                                                    insert_emoji = Some(emoji);
-                                                    ui.close();
-                                                }
+                                        egui::Popup::menu(&smile).show(|ui| {
+                                            ui.set_width(296.0);
+                                            ui.spacing_mut().item_spacing.y = 6.0;
+                                            for (title, emojis) in EMOJI_GROUPS {
+                                                ui.label(
+                                                    RichText::new(*title)
+                                                        .size(11.5)
+                                                        .color(p.text_faint),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                                    for emoji in *emojis {
+                                                        let b = egui::Button::new(
+                                                            RichText::new(*emoji).size(18.0).family(egui::FontFamily::Name("emoji".into())),
+                                                        )
+                                                        .frame(false)
+                                                        .min_size(Vec2::splat(30.0));
+                                                        if ui
+                                                            .add(b)
+                                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                                            .clicked()
+                                                        {
+                                                            insert_emoji = Some(emoji);
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
                                             }
                                         });
-                                    }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.add_space(4.0);
+                                            let words = compose::word_count(&comp.draft.body);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{words} word{}",
+                                                    if words == 1 { "" } else { "s" }
+                                                ))
+                                                .size(11.5)
+                                                .color(p.text_faint),
+                                            );
+                                            if !compact {
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    RichText::new("Ctrl+Enter to send")
+                                                        .size(11.5)
+                                                        .color(p.text_faint),
+                                                );
+                                            }
+                                        });
+                                    });
                                 });
-                                ui.add_space(6.0);
-                                let words = compose::word_count(&comp.draft.body);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{words} word{}",
-                                        if words == 1 { "" } else { "s" }
-                                    ))
-                                    .size(11.5)
-                                    .color(p.text_faint),
-                                );
-                                if !compact {
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new("Ctrl+Enter to send")
-                                            .size(11.5)
-                                            .color(p.text_faint),
-                                    );
-                                }
-                            });
                         });
                         if let Some(emoji) = insert_emoji {
                             compose_insert_text(&mut comp, emoji);
@@ -4446,7 +5042,56 @@ impl LunaApp {
                             apply_format_action(&mut comp, action, cursor);
                         }
 
-                        divider(ui, p, 0.0);
+                        if comp.schedule_mode {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(pad_x);
+                                ui.label(
+                                    RichText::new("Send in")
+                                        .size(12.5)
+                                        .color(p.text_dim),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut comp.schedule_minutes)
+                                        .desired_width(46.0)
+                                        .margin(Margin::symmetric(6, 5))
+                                        .font(FontId::proportional(13.0)),
+                                );
+                                ui.label(
+                                    RichText::new("minutes")
+                                        .size(12.5)
+                                        .color(p.text_dim),
+                                );
+                                if footer_button(
+                                    ui,
+                                    p,
+                                    "Confirm",
+                                    Some(Icon::Check),
+                                    FooterBtnKind::Primary,
+                                    true,
+                                    "Schedule this email",
+                                )
+                                .clicked()
+                                {
+                                    schedule_requested = true;
+                                }
+                                if footer_button(
+                                    ui,
+                                    p,
+                                    "Cancel",
+                                    None,
+                                    FooterBtnKind::Ghost,
+                                    true,
+                                    "Close schedule options",
+                                )
+                                .clicked()
+                                {
+                                    comp.schedule_mode = false;
+                                }
+                            });
+                        }
+
+                        hairline(ui, p, pad_x);
 
                         // Bottom action bar.
                         ui.allocate_ui_with_layout(
@@ -4456,64 +5101,136 @@ impl LunaApp {
                                 ui.set_min_size(Vec2::new(card_w, footer_h));
                                 ui.add_space(pad_x);
                                 let send_label = if comp.sending { "Sending…" } else { "Send" };
-                                let send = egui::Button::new(
-                                    RichText::new(send_label)
-                                        .strong()
-                                        .size(14.0)
-                                        .color(p.on_accent),
+                                if footer_button(
+                                    ui,
+                                    p,
+                                    send_label,
+                                    Some(Icon::Send),
+                                    FooterBtnKind::SplitSend,
+                                    !comp.sending,
+                                    "Send (Ctrl+Enter)",
                                 )
-                                .fill(p.accent)
-                                .corner_radius(CornerRadius::same(10))
-                                .min_size(Vec2::new(if compact { 84.0 } else { 96.0 }, 36.0));
-                                if ui
-                                    .add_enabled(!comp.sending, send)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Send (Ctrl+Enter)")
-                                    .clicked()
+                                .clicked()
                                 {
                                     send_requested = true;
                                 }
-                                ui.add_space(4.0);
-                                if ui.button(RichText::new("Schedule").size(13.0).color(p.text_dim)).clicked() {
-                                    comp.schedule_mode = !comp.schedule_mode;
+                                // Split-button chevron with send options.
+                                ui.add_space(1.0 - ui.spacing().item_spacing.x);
+                                let (chev_rect, chev) = ui.allocate_exact_size(
+                                    Vec2::new(28.0, 34.0),
+                                    if comp.sending { Sense::hover() } else { Sense::click() },
+                                );
+                                let chev_fill = if comp.sending {
+                                    with_alpha(p.accent, 110)
+                                } else if chev.hovered() {
+                                    hover_with(p.accent, 0.88)
+                                } else {
+                                    p.accent
+                                };
+                                ui.painter().rect_filled(
+                                    chev_rect,
+                                    CornerRadius { nw: 0, sw: 0, ne: 17, se: 17 },
+                                    chev_fill,
+                                );
+                                icons::draw(
+                                    ui.painter(),
+                                    Icon::ChevronDown,
+                                    chev_rect.center(),
+                                    14.0,
+                                    p.on_accent,
+                                );
+                                if !comp.sending {
+                                    let chev = chev
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("More send options");
+                                    egui::Popup::menu(&chev).show(|ui| {
+                                        if ui.button("Send now").clicked() {
+                                            send_requested = true;
+                                            ui.close();
+                                        }
+                                        if ui.button("Schedule send…").clicked() {
+                                            comp.schedule_mode = true;
+                                            ui.close();
+                                        }
+                                    });
                                 }
-                                if comp.schedule_mode {
-                                    ui.add(egui::TextEdit::singleline(&mut comp.schedule_minutes).desired_width(48.0));
-                                    ui.label(RichText::new("min").size(12.0).color(p.text_faint));
-                                    if ui.button(RichText::new("Confirm").size(13.0).color(p.text_dim)).clicked() {
-                                        schedule_requested = true;
+                                if comp.send_at.is_some() {
+                                    ui.add_space(6.0);
+                                    if footer_button(
+                                        ui,
+                                        p,
+                                        "Undo",
+                                        None,
+                                        FooterBtnKind::Ghost,
+                                        true,
+                                        "Cancel sending",
+                                    )
+                                    .clicked()
+                                    {
+                                        comp.send_at = None;
+                                        comp.sending = false;
                                     }
                                 }
-                                ui.add_space(4.0);
-                                let save = egui::Button::new(
-                                    RichText::new("Save draft").size(13.0).color(p.text_dim),
+                                ui.add_space(8.0);
+                                if footer_button(
+                                    ui,
+                                    p,
+                                    "Schedule",
+                                    Some(Icon::Clock),
+                                    FooterBtnKind::Secondary,
+                                    !comp.sending,
+                                    "Schedule send",
                                 )
-                                .fill(Color32::TRANSPARENT)
-                                .frame(false);
-                                if ui
-                                    .add_enabled(!comp.sending, save)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
+                                .clicked()
+                                {
+                                    comp.schedule_mode = !comp.schedule_mode;
+                                }
+                                footer_divider(ui, p);
+                                if footer_button(
+                                    ui,
+                                    p,
+                                    "Save draft",
+                                    Some(Icon::Save),
+                                    FooterBtnKind::Ghost,
+                                    !comp.sending,
+                                    "Save draft (Ctrl+S)",
+                                )
+                                .clicked()
                                 {
                                     save_requested = true;
                                 }
                                 if !compact {
-                                    ui.add_space(2.0);
+                                    ui.add_space(6.0);
+                                    if status_line == "Saved" {
+                                        let (check_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(16.0, 16.0),
+                                            Sense::hover(),
+                                        );
+                                        icons::draw(
+                                            ui.painter(),
+                                            Icon::Check,
+                                            check_rect.center(),
+                                            14.0,
+                                            p.text_faint,
+                                        );
+                                    }
                                     ui.label(
                                         RichText::new(status_line)
                                             .size(11.5)
                                             .color(p.text_faint),
                                     );
                                 }
-                                let discard = egui::Button::new(
-                                    RichText::new("Discard").size(13.0).color(p.text_dim),
+                                footer_divider(ui, p);
+                                if footer_button(
+                                    ui,
+                                    p,
+                                    "Discard",
+                                    Some(Icon::Trash),
+                                    FooterBtnKind::Ghost,
+                                    !comp.sending,
+                                    "Discard draft",
                                 )
-                                .fill(Color32::TRANSPARENT)
-                                .frame(false);
-                                if ui
-                                    .add_enabled(!comp.sending, discard)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
+                                .clicked()
                                 {
                                     if comp.has_content() {
                                         comp.confirm_discard = true;
@@ -4522,10 +5239,16 @@ impl LunaApp {
                                     }
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.add_space(pad_x - 6.0);
-                                    if icon_button(ui, p, Icon::Attach)
-                                        .on_hover_text("Attach files")
-                                        .clicked()
+                                    ui.add_space(pad_x - 4.0);
+                                    if icon_tool_button(
+                                        ui,
+                                        p,
+                                        Icon::Attach,
+                                        false,
+                                        true,
+                                        "Attach files",
+                                    )
+                                    .clicked()
                                     {
                                         if !comp.sending {
                                             comp.show_attach = true;
@@ -4539,7 +5262,7 @@ impl LunaApp {
         });
 
         // Keyboard shortcuts: Esc saves and closes, Ctrl+Enter sends, Ctrl+S saves a draft.
-        if !comp.confirm_discard {
+        if !comp.confirm_discard && comp.attachment_warning.is_none() {
             if !egui::Popup::is_any_open(&ctx)
                 && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
@@ -4577,6 +5300,8 @@ impl LunaApp {
                 compose_add_attachments(&mut comp, files);
             }
         }
+        #[cfg(target_os = "linux")]
+        compose_add_attachments(&mut comp, crate::wl_dnd::take_dropped());
         let dropped: Vec<String> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -4585,64 +5310,13 @@ impl LunaApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            for path in dropped {
-                if let Err(msg) = compose_validate_attachment(&path) {
-                    comp.attachment_note = Some(msg);
-                } else if !comp.draft.attachments.contains(&path) {
-                    comp.draft.attachments.push(path);
-                }
-            }
+            compose_add_attachments(&mut comp, dropped.into_iter().map(std::path::PathBuf::from).collect());
         }
 
-        // Paste files or images from the clipboard as attachments (Ctrl+V).
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
-            let mut consumed = false;
-            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                if let Ok(files) = clipboard.get().file_list() {
-                    for path in files {
-                        let pstr = path.to_string_lossy().to_string();
-                        if !comp.draft.attachments.contains(&pstr) {
-                            if compose_validate_attachment(&pstr).is_ok() {
-                                comp.draft.attachments.push(pstr);
-                                consumed = true;
-                            } else {
-                                comp.attachment_note = compose_validate_attachment(&pstr).err();
-                            }
-                        }
-                    }
-                }
-                if !consumed {
-                    if let Ok(img) = clipboard.get_image() {
-                        let w = img.width as u32;
-                        let h = img.height as u32;
-                        if let Some(rgba) = image::RgbaImage::from_raw(w, h, img.bytes.into_owned()) {
-                            let path = std::env::temp_dir().join(format!(
-                                "lunamail_paste_{}.png",
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis())
-                                    .unwrap_or(0)
-                            ));
-                            if rgba.save(&path).is_ok() {
-                                let pstr = path.to_string_lossy().to_string();
-                                if !comp.draft.attachments.contains(&pstr) {
-                                    if compose_validate_attachment(&pstr).is_ok() {
-                                        comp.draft.attachments.push(pstr);
-                                        consumed = true;
-                                    } else {
-                                        comp.attachment_note = compose_validate_attachment(&pstr).err();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if consumed {
-                ctx.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
-                });
-            }
+        if clipboard_busy && (send_requested || schedule_requested) {
+            send_requested = false;
+            schedule_requested = false;
+            comp.attachment_note = Some("Still pasting, try again in a moment".into());
         }
 
         // Autosave every 8 seconds when the draft changed.
@@ -4717,12 +5391,23 @@ impl LunaApp {
                 }
             }
             if problem.is_none() {
+                let mut total: u64 = 0;
                 for path in &comp.draft.attachments {
                     if let Err(msg) = compose_validate_attachment(path) {
                         problem = Some(msg);
                         comp.attachment_note = problem.clone();
                         break;
                     }
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        total += meta.len();
+                    }
+                }
+                if problem.is_none() && total > GMAIL_MAX_MESSAGE_BYTES {
+                    problem = Some(format!(
+                        "Attachments are {} in total. Gmail allows 25 MB per message.",
+                        format_file_size(total)
+                    ));
+                    comp.attachment_note = problem.clone();
                 }
             }
             if let Some(msg) = problem {
@@ -4731,11 +5416,7 @@ impl LunaApp {
                 comp.sending = true;
                 comp.saving_draft = false;
                 comp.attachment_note = None;
-                self.send(Command::Send {
-                    request: comp.request,
-                    account_id: comp.account_id.clone(),
-                    draft: outgoing_from_ui(&comp.draft, &comp.spans),
-                });
+                comp.send_at = Some(std::time::Instant::now() + Duration::from_secs(5));
             }
         }
 
@@ -4752,6 +5433,49 @@ impl LunaApp {
             });
             self.toast(format!("Scheduled in {minutes} minutes"), false);
             open = false;
+        }
+
+        // Attachment size warning modal.
+        if let Some(warning) = comp.attachment_warning.clone() {
+            let modal = egui::Modal::new(egui::Id::unique("compose_attachment_warning")).show(
+                &ctx,
+                |ui| {
+                    ui.set_width(400.0);
+                    ui.label(
+                        RichText::new("Attachment exceeds Gmail's size limit")
+                            .size(17.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Gmail allows up to 25 MB of attachments in total per message. These files were not added:")
+                            .size(13.0)
+                            .color(p.text_dim),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(warning).size(13.0).color(p.text));
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let ok = egui::Button::new(
+                                RichText::new("OK").strong().color(p.on_accent),
+                            )
+                            .fill(p.accent)
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(Vec2::new(88.0, 34.0));
+                            ui.add(ok)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                        })
+                        .inner
+                    })
+                    .inner
+                },
+            );
+            if modal.inner || modal.should_close() {
+                comp.attachment_warning = None;
+            }
         }
 
         // Discard confirmation modal.
@@ -5508,6 +6232,34 @@ fn text_button(label: &str, p: &Palette, primary: bool) -> egui::Button<'static>
         .min_size(Vec2::new(0.0, 26.0))
 }
 
+/// Paints the shared hover/active background for composer controls.
+fn tool_bg(
+    ui: &mut Ui,
+    p: &Palette,
+    rect: egui::Rect,
+    resp: &egui::Response,
+    active: bool,
+    enabled: bool,
+) -> Color32 {
+    let fill = if active {
+        p.accent_soft
+    } else if enabled && resp.hovered() {
+        p.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    }
+    if active {
+        p.accent
+    } else if !enabled {
+        p.text_faint
+    } else {
+        p.text_dim
+    }
+}
+
 fn fmt_button(
     ui: &mut Ui,
     p: &Palette,
@@ -5518,7 +6270,9 @@ fn fmt_button(
     active: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let mut rt = RichText::new(label).size(14.0).color(if active { p.accent } else { p.text_dim });
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let color = tool_bg(ui, p, rect, &resp, active, true);
+    let mut rt = RichText::new(label).size(14.5).color(color);
     if strong {
         rt = rt.strong();
     }
@@ -5528,48 +6282,149 @@ fn fmt_button(
     if underline {
         rt = rt.underline();
     }
-    ui.add(
-        egui::Button::new(rt)
-            .fill(if active { p.accent_soft } else { Color32::TRANSPARENT })
-            .stroke(Stroke::NONE)
-            .frame(false)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(30.0, 28.0)),
-    )
-    .on_hover_cursor(CursorIcon::PointingHand)
-    .on_hover_text(tooltip)
-}
-
-fn text_tool_button(
-    ui: &mut Ui,
-    p: &Palette,
-    label: &str,
-    active: bool,
-    tooltip: &str,
-) -> egui::Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), p.text);
-    let w = (galley.size().x + 18.0).ceil();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-    let fill = if active {
-        p.accent_soft
-    } else if resp.hovered() {
-        p.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    let galley = egui::WidgetText::from(rt).into_galley(
+        ui,
+        None,
+        0.0,
+        FontId::proportional(14.5),
+    );
     ui.painter().galley(
         Pos2::new(
             rect.center().x - galley.size().x * 0.5,
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
-        if active { p.accent } else { p.text_dim },
+        color,
     );
     resp.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tooltip)
+}
+
+fn icon_tool_button(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), sense);
+    let color = tool_bg(ui, p, rect, &resp, active, enabled);
+    icons::draw(ui.painter(), icon, rect.center(), 17.0, color);
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tooltip)
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
+fn footer_divider(ui: &mut Ui, p: &Palette) {
+    ui.add_space(6.0);
+    let (line, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
+    ui.painter().rect_filled(line, 0.0, p.border);
+    ui.add_space(6.0);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FooterBtnKind {
+    Primary,
+    /// Left half of the Send split button.
+    SplitSend,
+    Secondary,
+    Ghost,
+}
+
+fn footer_button(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    icon: Option<Icon>,
+    kind: FooterBtnKind,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), p.text);
+    let text_w = galley.size().x;
+    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    let pad = match kind {
+        FooterBtnKind::Ghost => 10.0,
+        _ => 14.0,
+    };
+    let w = (text_w + icon_w + pad * 2.0).max(34.0);
+    let h = 34.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    let hovered = enabled && resp.hovered();
+    let (fill, text_color) = match kind {
+        FooterBtnKind::Primary | FooterBtnKind::SplitSend => (
+            if !enabled {
+                with_alpha(p.accent, 110)
+            } else if hovered {
+                hover_with(p.accent, 0.88)
+            } else {
+                p.accent
+            },
+            p.on_accent,
+        ),
+        FooterBtnKind::Secondary => (
+            if hovered { p.hover } else { p.surface },
+            if enabled { p.text } else { p.text_faint },
+        ),
+        FooterBtnKind::Ghost => (
+            if hovered { p.hover } else { Color32::TRANSPARENT },
+            if enabled { p.text_dim } else { p.text_faint },
+        ),
+    };
+    let radius = match kind {
+        FooterBtnKind::Ghost => CornerRadius::same(8),
+        FooterBtnKind::SplitSend => CornerRadius { nw: 17, sw: 17, ne: 0, se: 0 },
+        _ => CornerRadius::same(17),
+    };
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
+    if kind == FooterBtnKind::Secondary {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let content_w = text_w + icon_w;
+    let x0 = rect.center().x - content_w * 0.5;
+    if let Some(icon) = icon {
+        icons::draw(
+            painter,
+            icon,
+            Pos2::new(x0 + 7.0, rect.center().y),
+            16.0,
+            text_color,
+        );
+    }
+    let color = match kind {
+        FooterBtnKind::Primary | FooterBtnKind::SplitSend => text_color,
+        _ => text_color,
+    };
+    painter.text(
+        Pos2::new(x0 + icon_w + text_w * 0.5 - 1.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        label,
+        font,
+        color,
+    );
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tooltip)
+    } else {
+        resp.on_hover_text(tooltip)
+    }
 }
 
 fn compose_suggestions(comp: &ComposeState, field: RecipientField) -> Vec<(String, String)> {
@@ -5612,6 +6467,55 @@ fn commit_typed_recipient(comp: &mut ComposeState, field: RecipientField) {
     }
 }
 
+/// Splits pasted recipient text into single addresses and adds each valid one
+/// as a chip. Invalid leftovers stay in the input so the user can fix them.
+fn paste_recipients(comp: &mut ComposeState, field: RecipientField, text: &str) {
+    let mut parts: Vec<String> = Vec::new();
+    for chunk in text.split(|c: char| c == ',' || c == ';' || c == '\n' || c == '\r') {
+        let chunk = chunk.trim();
+        if chunk.is_empty() {
+            continue;
+        }
+        // A pasted list may use spaces instead of commas.
+        let words: Vec<&str> = chunk.split_whitespace().collect();
+        if !chunk.contains('<') && words.len() > 1 && words.iter().all(|w| compose::valid_email(w)) {
+            parts.extend(words.iter().map(|w| w.to_string()));
+        } else {
+            parts.push(chunk.to_string());
+        }
+    }
+    let mut invalid: Option<String> = None;
+    let before = split_recipients(comp.recipients(field)).len();
+    for part in parts {
+        if compose::valid_email(&part) {
+            comp.add_recipient(field, &part);
+        } else {
+            invalid = Some(part);
+        }
+    }
+    let added = split_recipients(comp.recipients(field)).len().saturating_sub(before);
+    if let Some(bad) = invalid {
+        let existing = comp.input(field).trim().to_string();
+        let combined = if existing.is_empty() {
+            bad
+        } else {
+            format!("{existing}, {bad}")
+        };
+        comp.set_input(field, combined.clone());
+        comp.recipient_error = Some((field, format!("“{combined}” is not a valid email address")));
+        comp.set_paste_status(format!("Pasted {added} address{}; check the invalid one", if added == 1 { "" } else { "es" }));
+    } else {
+        comp.recipient_error = None;
+        comp.set_paste_status(if added == 1 {
+            "1 address pasted".to_string()
+        } else {
+            format!("{added} addresses pasted")
+        });
+    }
+    comp.suggest_field = Some(field);
+    comp.suggestion_index = 0;
+}
+
 /// Commits complete addresses separated by commas or semicolons while typing.
 fn split_completed_recipients(comp: &mut ComposeState, field: RecipientField) {
     let raw = comp.input(field).to_string();
@@ -5651,35 +6555,65 @@ fn recipient_row(
     p: &Palette,
     comp: &mut ComposeState,
     avatars: &mut crate::avatars::AvatarStore,
+    accounts: &[Account],
     remote_pictures: bool,
     field: RecipientField,
     pad_x: f32,
-    compact: bool,
+    _compact: bool,
 ) {
-    let pad = if compact { 14.0 } else { pad_x };
+    let pad = pad_x;
     let input_id = egui::Id::unique(field.id());
     let chips: Vec<String> = split_recipients(comp.recipients(field))
         .into_iter()
         .map(|s| s.to_string())
         .collect();
-    ui.horizontal(|ui| {
+    // Label column | bordered input (chips below) | trailing action.
+    const LABEL_W: f32 = 64.0;
+    const TRAIL_W: f32 = 44.0;
+    const BOX_H: f32 = 34.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(pad);
-        let reserve = if field == RecipientField::To && !comp.show_cc {
-            64.0
-        } else {
-            0.0
-        };
-        let avail = ui.available_width();
-        let row_w = (avail - reserve - pad).max(120.0);
+        let row_focused = ui.memory(|m| m.has_focus(input_id));
+        field_label(ui, field.label(), if row_focused { p.accent } else { p.text_dim }, LABEL_W, BOX_H);
+        let col_w = (ui.available_width() - pad - TRAIL_W).max(120.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(row_w, 0.0),
+            Vec2::new(col_w, 0.0),
             Layout::top_down(Align::Min),
             |ui| {
-                ui.set_width(row_w);
+                ui.set_width(col_w);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 let mut remove_chip: Option<usize> = None;
                 let mut pick: Option<(String, String)> = None;
                 let mut submit_typed = false;
                 let has_focus = ui.memory(|m| m.has_focus(input_id));
+                // Pasted address lists become chips at once. Backspace on an
+                // empty field removes the last chip.
+                if has_focus {
+                    let pasted: Vec<String> = ui.input_mut(|i| {
+                        let mut out = Vec::new();
+                        i.events.retain(|e| {
+                            if let egui::Event::Paste(text) = e {
+                                out.push(text.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        out
+                    });
+                    for text in pasted {
+                        paste_recipients(comp, field, &text);
+                    }
+                    if comp.input(field).is_empty()
+                        && !chips.is_empty()
+                        && ui.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+                        })
+                    {
+                        remove_chip = Some(chips.len() - 1);
+                    }
+                }
                 let suggestions_before = if comp.suggest_field == Some(field) {
                     compose_suggestions(comp, field)
                 } else {
@@ -5726,92 +6660,44 @@ fn recipient_row(
                     }
                 }
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    let label_w = if compact { 28.0 } else { 38.0 };
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(label_w, 28.0),
-                        Layout::left_to_right(Align::Center),
+                let links_inline = field == RecipientField::To && chips.is_empty();
+                let (box_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(col_w, BOX_H), Sense::hover());
+                ui.painter().rect_stroke(
+                    box_rect,
+                    CornerRadius::same(10),
+                    Stroke::new(1.0, if row_focused { p.accent } else { p.border }),
+                    egui::StrokeKind::Inside,
+                );
+                let mut input_rect = box_rect.shrink2(Vec2::new(10.0, 2.0));
+                if links_inline {
+                    let links_rect = egui::Rect::from_min_max(
+                        Pos2::new(box_rect.right() - 96.0, box_rect.top()),
+                        box_rect.max,
+                    );
+                    input_rect.max.x = links_rect.left();
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(links_rect)
+                            .layout(Layout::right_to_left(Align::Center)),
                         |ui| {
-                            ui.label(
-                                RichText::new(field.label())
-                                    .size(14.0)
-                                    .color(p.text_dim),
-                            );
+                            ui.add_space(6.0);
+                            cc_bcc_links(ui, p, comp);
                         },
                     );
-                    for (i, item) in chips.iter().enumerate() {
-                        let display = if item.chars().count() > 30 {
-                            format!("{}…", item.chars().take(29).collect::<String>())
-                        } else {
-                            item.clone()
-                        };
-                        Frame::new()
-                            .fill(p.surface_alt)
-                            .stroke(Stroke::new(1.0, with_alpha(p.border, 140)))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(7, 3))
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(display)
-                                            .size(12.5)
-                                            .color(p.text),
-                                    );
-                                    let (r, resp) =
-                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                                    if resp.hovered() {
-                                        ui.painter().circle_filled(r.center(), 8.0, p.hover);
-                                    }
-                                    ui.painter().text(
-                                        r.center(),
-                                        Align2::CENTER_CENTER,
-                                        "×",
-                                        FontId::proportional(13.0),
-                                        if resp.hovered() { p.text } else { p.text_dim },
-                                    );
-                                    if resp
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text("Remove")
-                                        .clicked()
-                                    {
-                                        remove_chip = Some(i);
-                                    }
-                                });
-                            });
-                    }
-                    let input_w = if chips.is_empty() {
-                        (row_w - if compact { 34.0 } else { 44.0 }).max(120.0)
-                    } else {
-                        190.0
-                    };
-                    let hint = if chips.is_empty() {
-                        if field == RecipientField::To {
-                            "Recipients"
-                        } else {
-                            field.label()
-                        }
-                    } else {
-                        ""
-                    };
-                    let resp = ui
-                        .allocate_ui_with_layout(
-                            Vec2::new(input_w, 28.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.add(
-                                    TextEdit::singleline(comp.input_mut(field))
-                                        .id(input_id)
-                                        .hint_text(RichText::new(hint).color(p.text_faint))
-                                        .frame(Frame::new())
-                                        .desired_width(input_w)
-                                        .font(FontId::proportional(14.0))
-                                        .margin(Margin::symmetric(0, 0)),
-                                )
-                            },
-                        )
-                        .inner;
+                }
+                let hint = if field == RecipientField::To { "Recipients" } else { "" };
+                let resp = ui.put(
+                    input_rect,
+                    TextEdit::singleline(comp.input_mut(field))
+                        .id(input_id)
+                        .hint_text(RichText::new(hint).color(p.text_faint))
+                        .frame(Frame::new())
+                        .desired_width(input_rect.width())
+                        .align(egui::Align2::LEFT_CENTER)
+                        .font(FontId::proportional(14.5))
+                        .margin(Margin::symmetric(2, 0)),
+                );
                     if resp.has_focus() {
                         comp.suggest_field = Some(field);
                         if let Some((f, _)) = &comp.recipient_error {
@@ -5881,15 +6767,19 @@ fn recipient_row(
                                     // Avatar for each suggestion, like Gmail.
                                     let color = theme::avatar_color(email, p.dark);
                                     let initials = initials_for(name, email);
+                                    let photo = accounts
+                                        .iter()
+                                        .find(|a| a.email.eq_ignore_ascii_case(email))
+                                        .and_then(|a| a.picture.as_deref());
                                     avatars.draw(
                                         ui.painter(),
                                         Pos2::new(row_rect.left() + 18.0, row_rect.center().y),
                                         11.0,
                                         email,
-                                        None,
+                                        photo,
                                         &initials,
                                         color,
-                                        remote_pictures,
+                                        photo.is_some() || remote_pictures,
                                     );
                                     let label = if name.trim().is_empty() {
                                         email.clone()
@@ -5942,42 +6832,206 @@ fn recipient_row(
                         }
                         let _ = show_popup;
                     }
-                });
+
+                if !chips.is_empty() {
+                    let links_w = if field == RecipientField::To { 96.0 } else { 0.0 };
+                    ui.horizontal_top(|ui| {
+                        let chips_w = (col_w - links_w - 6.0).max(100.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(chips_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(chips_w);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (i, item) in chips.iter().enumerate() {
+                        let addr = compose::email_address(item);
+                        let name = item
+                            .split('<')
+                            .next()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(addr);
+                        let display = if name.chars().count() > 26 {
+                            format!("{}…", name.chars().take(25).collect::<String>())
+                        } else {
+                            name.to_string()
+                        };
+                        Frame::new()
+                            .fill(p.surface)
+                            .stroke(Stroke::new(1.0, with_alpha(p.border, 190)))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin {
+                                left: 6,
+                                right: 8,
+                                top: 3,
+                                bottom: 3,
+                            })
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.horizontal(|ui| {
+                                    let (av_rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(20.0),
+                                        Sense::hover(),
+                                    );
+                                    let color = theme::avatar_color(addr, p.dark);
+                                    let initials = initials_for(name, addr);
+                                    let photo = accounts
+                                        .iter()
+                                        .find(|a| a.email.eq_ignore_ascii_case(addr))
+                                        .and_then(|a| a.picture.as_deref());
+                                    avatars.draw(
+                                        ui.painter(),
+                                        av_rect.center(),
+                                        10.0,
+                                        addr,
+                                        photo,
+                                        &initials,
+                                        color,
+                                        photo.is_some() || remote_pictures,
+                                    );
+                                    ui.label(
+                                        RichText::new(display)
+                                            .size(12.5)
+                                            .color(p.text),
+                                    )
+                                    .on_hover_text(item);
+                                    let (r, resp) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.painter().circle_filled(r.center(), 8.0, p.hover);
+                                    }
+                                    ui.painter().text(
+                                        r.center(),
+                                        Align2::CENTER_CENTER,
+                                        "×",
+                                        FontId::proportional(13.0),
+                                        if resp.hovered() { p.text } else { p.text_dim },
+                                    );
+                                    if resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Remove")
+                                        .clicked()
+                                    {
+                                        remove_chip = Some(i);
+                                    }
+                                });
+                            });
+                    }
+                                });
+                            },
+                        );
+                        if field == RecipientField::To {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(links_w, 28.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| cc_bcc_links(ui, p, comp),
+                            );
+                        }
+                    });
+                }
 
                 if let Some(i) = remove_chip {
                     comp.remove_recipient(field, i);
                 }
                 if let Some((f, err)) = &comp.recipient_error {
                     if *f == field {
-                        ui.horizontal(|ui| {
-                            ui.add_space(if compact { 32.0 } else { 44.0 });
-                            ui.label(RichText::new(err).size(11.5).color(p.danger));
-                        });
+                        ui.label(RichText::new(err).size(11.5).color(p.danger));
                     }
                 }
-                ui.add_space(2.0);
             },
         );
-        if reserve > 0.0 {
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                ui.add_space(pad - 6.0);
-                let cc = egui::Button::new(
-                    RichText::new("Cc/Bcc").size(13.0).color(p.text_dim),
-                )
-                .fill(Color32::TRANSPARENT)
-                .frame(false);
-                if ui
-                    .add(cc)
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Show Cc and Bcc fields")
-                    .clicked()
-                {
-                    comp.show_cc = true;
+        ui.allocate_ui_with_layout(
+            Vec2::new(TRAIL_W, BOX_H),
+            Layout::right_to_left(Align::Center),
+            |ui| match field {
+                RecipientField::To => contacts_menu(ui, p, comp),
+                RecipientField::Cc => {
+                    if icon_tool_button(ui, p, Icon::Close, false, true, "Hide Cc").clicked() {
+                        comp.show_cc = false;
+                    }
                 }
-            });
-        }
+                RecipientField::Bcc => {
+                    if icon_tool_button(ui, p, Icon::Close, false, true, "Hide Bcc").clicked() {
+                        comp.show_bcc = false;
+                    }
+                }
+            },
+        );
     });
 }
+
+fn field_label(ui: &mut Ui, text: &str, color: Color32, width: f32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    ui.painter().text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(13.0),
+        color,
+    );
+}
+
+/// Cc and Bcc toggles. A hidden field that still has addresses shows its
+/// count, because those people will still receive the message.
+fn cc_bcc_links(ui: &mut Ui, p: &Palette, comp: &mut ComposeState) {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    let cc = split_recipients(&comp.draft.cc).len();
+    let bcc = split_recipients(&comp.draft.bcc).len();
+    // Right-to-left layout: Bcc is added first.
+    for (name, count, shown) in [("Bcc", bcc, &mut comp.show_bcc), ("Cc", cc, &mut comp.show_cc)] {
+        let label = if !*shown && count > 0 {
+            format!("{name} ({count})")
+        } else {
+            name.to_string()
+        };
+        let mut text = RichText::new(label).size(13.0).color(p.accent);
+        if *shown {
+            text = text.strong();
+        }
+        let tip = format!("{} {name}", if *shown { "Hide" } else { "Show" });
+        if ui
+            .add(egui::Button::new(text).frame(false))
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            *shown = !*shown;
+        }
+    }
+}
+
+/// Dropdown of people from recent mail; picking one adds it to "To".
+fn contacts_menu(ui: &mut Ui, p: &Palette, comp: &mut ComposeState) {
+    let resp = icon_tool_button(ui, p, Icon::People, false, true, "Add from contacts");
+    let mut picked: Option<String> = None;
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(260.0);
+        if comp.contacts.is_empty() {
+            ui.label(RichText::new("No recent contacts yet").size(12.5).color(p.text_dim));
+            return;
+        }
+        ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            for (name, email) in &comp.contacts {
+                let entry = if name.trim().is_empty() {
+                    email.clone()
+                } else {
+                    format!("{} <{}>", name.trim(), email)
+                };
+                if ui.add(egui::Button::new(&entry).frame(false)).clicked() {
+                    picked = Some(entry);
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(entry) = picked {
+        comp.add_recipient(RecipientField::To, &entry);
+    }
+}
+
+/// Gmail's total message size limit for attachments (25 MB).
+const GMAIL_MAX_MESSAGE_BYTES: u64 = 25 * 1024 * 1024;
 
 fn compose_validate_attachment(path: &str) -> Result<(), String> {
     let name = std::path::Path::new(path)
@@ -5986,7 +7040,7 @@ fn compose_validate_attachment(path: &str) -> Result<(), String> {
         .unwrap_or_else(|| path.to_string());
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => {
-            if meta.len() > 25 * 1024 * 1024 {
+            if meta.len() > GMAIL_MAX_MESSAGE_BYTES {
                 Err(format!("{name} is larger than 25 MB (Gmail limit)"))
             } else {
                 Ok(())
@@ -5998,16 +7052,47 @@ fn compose_validate_attachment(path: &str) -> Result<(), String> {
 }
 
 fn compose_add_attachments(comp: &mut ComposeState, files: Vec<std::path::PathBuf>) {
+    let mut total: u64 = comp
+        .draft
+        .attachments
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    let mut rejected: Vec<String> = Vec::new();
     for f in files {
         let path = f.to_string_lossy().to_string();
         if comp.draft.attachments.contains(&path) {
             continue;
         }
-        if let Err(msg) = compose_validate_attachment(&path) {
-            comp.attachment_note = Some(msg);
-        } else {
-            comp.draft.attachments.push(path);
+        let name = f
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone());
+        match std::fs::metadata(&f) {
+            Ok(meta) if meta.is_file() => {
+                if meta.len() > GMAIL_MAX_MESSAGE_BYTES {
+                    rejected.push(format!(
+                        "{name} is {} (larger than the 25 MB Gmail limit)",
+                        format_file_size(meta.len())
+                    ));
+                } else if total + meta.len() > GMAIL_MAX_MESSAGE_BYTES {
+                    rejected.push(format!(
+                        "{name} is {} and would make the attachments {}. Gmail allows 25 MB in total.",
+                        format_file_size(meta.len()),
+                        format_file_size(total + meta.len())
+                    ));
+                } else {
+                    total += meta.len();
+                    comp.draft.attachments.push(path);
+                }
+            }
+            Ok(_) => rejected.push(format!("{name} is not a file")),
+            Err(_) => rejected.push(format!("Cannot read attachment: {name}")),
         }
+    }
+    if !rejected.is_empty() {
+        comp.attachment_note = Some(rejected.join("; "));
+        comp.attachment_warning = Some(rejected.join("\n\n"));
     }
 }
 
@@ -6028,10 +7113,12 @@ fn compose_attachments_ui(
     pad_x: f32,
 ) {
     let mut remove: Option<usize> = None;
+    let preview_id = egui::Id::unique("attachment_preview");
+    let mut insert: Option<String> = None;
     ScrollArea::horizontal()
         .id_salt("compose_attachment_scroll")
         .auto_shrink([false, true])
-        .max_height(60.0)
+        .max_height(134.0)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(pad_x);
@@ -6047,6 +7134,33 @@ fn compose_attachments_ui(
                         .map(|s| s.to_string_lossy().to_uppercase())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "FILE".into());
+                    if let Some(tex) = is_image(path).then(|| image_texture(ui.ctx(), path)).flatten() {
+                        // Gmail-style card: cropped thumbnail, name, remove button.
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(132.0, 96.0), Sense::click());
+                            let [w, h] = tex.resolution().map(|v| v as f32);
+                            let k = (rect.width() / w).max(rect.height() / h);
+                            let crop = Vec2::new(rect.width() / (w * k), rect.height() / (h * k));
+                            let uv = egui::Rect::from_center_size(Pos2::new(0.5, 0.5), crop);
+                            egui::Image::new(&tex).uv(uv).corner_radius(CornerRadius::same(8)).paint_at(ui, rect);
+                            ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                            let x = egui::Rect::from_center_size(rect.right_top() + Vec2::new(-13.0, 13.0), Vec2::splat(20.0));
+                            let close = ui.interact(x, resp.id.with("remove"), Sense::click());
+                            ui.painter().circle_filled(x.center(), 10.0, Color32::from_black_alpha(170));
+                            ui.painter().text(x.center(), Align2::CENTER_CENTER, "×", FontId::proportional(14.0), Color32::WHITE);
+                            if close.clicked() {
+                                remove = Some(i);
+                            } else if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Preview").clicked() {
+                                ui.data_mut(|d| d.insert_temp(preview_id, path.clone()));
+                            }
+                            ui.set_max_width(132.0);
+                            if ui.small_button("Insert in text").on_hover_text(&name).clicked() {
+                                insert = Some(format!("\n[image: {name}]\n"));
+                            }
+                        });
+                        continue;
+                    }
                     let size = std::fs::metadata(pb).map(|m| m.len()).unwrap_or(0);
                     let short = if name.chars().count() > 26 {
                         format!("{}…", name.chars().take(25).collect::<String>())
@@ -6116,9 +7230,175 @@ fn compose_attachments_ui(
                 }
             });
         });
-    if let Some(i) = remove {
-        comp.draft.attachments.remove(i);
+    if let Some(marker) = insert {
+        compose_insert_text(comp, &marker);
     }
+    if let Some(i) = remove {
+        let path = comp.draft.attachments.remove(i);
+        ui.data_mut(|d| d.remove::<Option<egui::TextureHandle>>(egui::Id::unique(("attachment_thumb", path))));
+    }
+    if let Some(path) = ui.data(|d| d.get_temp::<String>(preview_id)) {
+        let ctx = ui.ctx().clone();
+        let max = ctx.content_rect().size() * 0.85;
+        let modal = egui::Modal::new(preview_id.with("modal")).show(&ctx, |ui| {
+            if let Some(tex) = image_texture(ui.ctx(), &path) {
+                ui.add(egui::Image::new(&tex).max_size(max - Vec2::new(0.0, 40.0)));
+            }
+            ui.button("Close").clicked()
+        });
+        // Consumes Esc so that it closes the preview and not the compose window.
+        if modal.inner || modal.backdrop_response.clicked()
+            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            ctx.data_mut(|d| d.remove::<String>(preview_id));
+        }
+    }
+}
+
+enum ClipboardRead {
+    Files(Vec<std::path::PathBuf>),
+    Text(String),
+    Empty,
+}
+
+enum ClipJob {
+    Read(std::sync::mpsc::Sender<ClipboardRead>, Context),
+    Write(String),
+}
+
+/// Reads the clipboard in priority order: copied files, then an image (saved as
+/// a quickly compressed PNG), then text. Files come first so a file manager that
+/// also offers the file path as text attaches the files instead of pasting a path.
+fn read_clipboard(clipboard: &mut arboard::Clipboard) -> ClipboardRead {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    if let Ok(files) = clipboard.get().file_list() {
+        if !files.is_empty() {
+            return ClipboardRead::Files(files);
+        }
+    }
+    if let Ok(img) = clipboard.get_image() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let path = std::env::temp_dir().join(format!("lunamail_paste_{stamp}.png"));
+        let saved = std::fs::File::create(&path).ok().and_then(|file| {
+            PngEncoder::new_with_quality(std::io::BufWriter::new(file), CompressionType::Fast, FilterType::NoFilter)
+                .write_image(&img.bytes, img.width as u32, img.height as u32, image::ExtendedColorType::Rgba8)
+                .ok()
+        });
+        if saved.is_some() {
+            return ClipboardRead::Files(vec![path]);
+        }
+    }
+    if let Ok(text) = clipboard.get().text() {
+        if !text.is_empty() {
+            return ClipboardRead::Text(text);
+        }
+    }
+    ClipboardRead::Empty
+}
+
+/// One background worker owns the OS clipboard connection for the whole app.
+fn clip_jobs() -> std::sync::mpsc::Sender<ClipJob> {
+    use std::sync::{mpsc, OnceLock};
+    static JOBS: OnceLock<mpsc::Sender<ClipJob>> = OnceLock::new();
+    JOBS.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ClipJob>();
+        std::thread::spawn(move || {
+            let mut clipboard: Option<arboard::Clipboard> = None;
+            while let Ok(job) = rx.recv() {
+                if clipboard.is_none() {
+                    clipboard = arboard::Clipboard::new().ok();
+                }
+                let Some(cb) = clipboard.as_mut() else {
+                    if let ClipJob::Read(reply, ctx) = job {
+                        let _ = reply.send(ClipboardRead::Empty);
+                        ctx.request_repaint();
+                    }
+                    continue;
+                };
+                match job {
+                    ClipJob::Read(reply, ctx) => {
+                        let content = read_clipboard(cb);
+                        let _ = reply.send(content);
+                        ctx.request_repaint();
+                    }
+                    ClipJob::Write(text) => {
+                        if cb.set_text(text.as_str()).is_err() {
+                            clipboard = arboard::Clipboard::new().ok();
+                            if let Some(cb) = clipboard.as_mut() {
+                                let _ = cb.set_text(text);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        tx
+    })
+    .clone()
+}
+
+fn request_clipboard_read(ctx: &Context) -> std::sync::mpsc::Receiver<ClipboardRead> {
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let _ = clip_jobs().send(ClipJob::Read(reply_tx, ctx.clone()));
+    reply_rx
+}
+
+fn clipboard_write(text: String) {
+    let _ = clip_jobs().send(ClipJob::Write(text));
+}
+
+/// Returns the files when the pasted text is a list of file paths or file:// URIs
+/// (some file managers offer only the paths as text).
+fn paths_from_pasted_text(text: &str) -> Option<Vec<std::path::PathBuf>> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_matches('"');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let path = if line.starts_with("file://") {
+            url::Url::parse(line).ok()?.to_file_path().ok()?
+        } else {
+            std::path::PathBuf::from(line)
+        };
+        if !path.is_file() {
+            return None;
+        }
+        out.push(path);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn is_image(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| lower.ends_with(e))
+}
+
+/// Decode once per window, downscaled, on a background thread.
+fn image_texture(ctx: &Context, path: &str) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique(("attachment_thumb", path.to_string()));
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return cached;
+    }
+    // None marks "decoding"; the file chip shows until the thumbnail is ready.
+    ctx.data_mut(|d| d.insert_temp(id, None::<egui::TextureHandle>));
+    let (ctx, path) = (ctx.clone(), path.to_string());
+    std::thread::spawn(move || {
+        let Ok(img) = image::open(&path) else { return };
+        let img = if img.width().max(img.height()) > 1600 { img.thumbnail(1600, 1600) } else { img }.to_rgba8();
+        let size = [img.width() as usize, img.height() as usize];
+        let tex = ctx.load_texture(path, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(id, Some(tex)));
+        ctx.request_repaint();
+    });
+    None
 }
 
 fn compose_insert_text(comp: &mut ComposeState, text: &str) {
@@ -6204,6 +7484,9 @@ fn apply_format_action(comp: &mut ComposeState, action: FmtAction, cursor: usize
         }
         FmtAction::Bullet => {
             apply_line_and_sync(comp, start, end, compose::LineAction::ToggleBullet);
+        }
+        FmtAction::Numbered => {
+            apply_line_and_sync(comp, start, end, compose::LineAction::ToggleNumbered);
         }
         FmtAction::Quote => {
             apply_line_and_sync(comp, start, end, compose::LineAction::ToggleQuote);
@@ -6853,6 +8136,13 @@ fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// A 1px rule that takes no more height than the line itself.
+fn hairline(ui: &mut Ui, p: &Palette, inset: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect.shrink2(Vec2::new(inset, 0.0)), 0.0, p.border);
+}
+
 fn divider(ui: &mut Ui, p: &Palette, inset: f32) {
     ui.horizontal(|ui| {
         ui.add_space(inset);
@@ -6881,6 +8171,7 @@ fn settings_card(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui
 impl eframe::App for LunaApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_clipboard(&ctx);
         // Keep painting every frame while the user scrolls, so scrolling runs at
         // the full frame rate instead of waiting for the next timer tick.
         if ctx.input(|i| i.is_scrolling() || i.pointer.is_decidedly_dragging()) {
@@ -6889,8 +8180,7 @@ impl eframe::App for LunaApp {
         if self.start_hidden {
             self.start_hidden = false;
             self.hidden = true;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         let p = self.palette_for(&ctx);
         let key = (p.dark, self.settings.accent);
@@ -6918,43 +8208,25 @@ impl eframe::App for LunaApp {
         // binding. Do not turn that request into a hidden background process:
         // keep close-to-tray available on desktop environments where it is
         // explicitly enabled, but always honour close requests under Hyprland.
-        let running_under_hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+        // Do not lose a message that is still inside its Undo window.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.compose.iter().chain(&self.parked).any(|c| c.send_at.is_some())
+            && !(self.settings.close_to_tray && self.tray.is_some() && !self.quitting)
+        {
+            self.quitting = false;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.toast("Sending your message, close again in a few seconds", false);
+        }
+        // Close button -> let the window close, but keep running in the tray.
         if ctx.input(|i| i.viewport().close_requested())
             && self.settings.close_to_tray
-            && !running_under_hyprland
+            && self.tray.is_some()
             && !self.quitting
         {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.hidden = true;
         }
-        if self.hidden {
-            // Keep processing sync events and tray actions while hidden in the tray.
-            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-        }
 
-        self.handle_events(&ctx);
-        self.handle_tray_actions(&ctx);
-        self.handle_widget_commands(&ctx);
-        // Send scheduled emails that are due.
-        let now = std::time::Instant::now();
-        let mut due: Vec<ScheduledSend> = Vec::new();
-        self.scheduled.retain(|s| {
-            if s.due <= now {
-                due.push(s.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for s in due {
-            self.send(Command::Send {
-                request: s.request,
-                account_id: s.account_id,
-                draft: s.draft,
-            });
-            self.toast("Sending scheduled message", false);
-        }
+        self.tick(&ctx);
         self.images.poll(&ctx);
 
         // Keyboard shortcuts
@@ -6969,10 +8241,33 @@ impl eframe::App for LunaApp {
         let key = |k| idle && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
         let compose_key = key(egui::Key::C);
         let slash = key(egui::Key::Slash);
+        // Gmail keys on the open conversation. Shift+U must be read before U.
+        if let (true, Some(thread_id)) = (idle, self.selected_id.clone()) {
+            if let Some(account_id) = self.threads.iter().find(|t| t.id == thread_id).map(|t| t.account_id.clone()) {
+                let shift_u = ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::U));
+                let hash = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "#")));
+                let command = if shift_u {
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::U));
+                    Some(Command::MarkRead { account_id, thread_id, unread: true })
+                } else if key(egui::Key::E) {
+                    Some(Command::Archive { account_id, thread_id })
+                } else if hash || key(egui::Key::Delete) {
+                    Some(Command::Trash { account_id, thread_id })
+                } else {
+                    None
+                };
+                if let Some(command) = command {
+                    self.send(command);
+                    self.selected = None;
+                    self.selected_id = None;
+                    self.needs_refresh = true;
+                }
+            }
+        }
         let unread = key(egui::Key::U);
         let refresh = key(egui::Key::R);
         let step: isize = if key(egui::Key::J) { 1 } else if key(egui::Key::K) { -1 } else { 0 };
-        if (new_mail || compose_key) && self.compose.is_none() && !self.accounts.is_empty() {
+        if (new_mail || (compose_key && self.compose.is_none())) && !self.accounts.is_empty() {
             if let Some(acc) = self.active_account().map(|a| a.id.clone()) {
                 self.settings_open = false;
                 self.open_compose(Draft::default(), acc);
@@ -7088,13 +8383,94 @@ impl eframe::App for LunaApp {
                             self.ui_sidebar(ui, &p, collapsed);
                         });
 
+                    self.ui_undo_bar(&ui.ctx().clone());
+                    if !self.parked.is_empty() && !self.settings_open {
+                        let offset = if self.compose.is_none() { 20.0 } else if self.compose_min { 200.0 } else if self.compose_full { 940.0 } else { 590.0 };
+                        let mut switch = None;
+                        egui::Area::new(egui::Id::unique("lunamail_parked"))
+                            .order(egui::Order::Foreground)
+                            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-offset, -8.0))
+                            .show(ui.ctx(), |ui| {
+                                ui.vertical(|ui| {
+                                    for (i, c) in self.parked.iter().enumerate() {
+                                        let subject: String = c.draft.subject.chars().take(20).collect();
+                                        let title = if subject.is_empty() { "New message".to_string() } else { subject };
+                                        if ui.button(title).clicked() {
+                                            switch = Some(i);
+                                        }
+                                    }
+                                });
+                            });
+                        if let Some(i) = switch {
+                            let next = self.parked.remove(i);
+                            self.park_compose();
+                            self.compose = Some(next);
+                            self.compose_min = false;
+                        }
+                    }
+                    // Gmail-style compose window docked bottom-right, above the mail.
+                    if self.compose.is_some() && self.compose_min && !self.settings_open {
+                        egui::Area::new(egui::Id::unique("lunamail_compose_min"))
+                            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -12.0))
+                            .show(ui.ctx(), |ui| {
+                                Frame::new()
+                                    .fill(p.surface)
+                                    .stroke(Stroke::new(1.0, with_alpha(p.border, 220)))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .shadow(p.shadow)
+                                    .inner_margin(Margin::symmetric(14, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            icons::draw(
+                                                ui.painter(),
+                                                Icon::Compose,
+                                                ui.cursor().min + Vec2::new(9.0, 14.0),
+                                                16.0,
+                                                p.accent,
+                                            );
+                                            ui.add_space(18.0);
+                                            let open = egui::Button::new(
+                                                RichText::new("New message")
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(p.text),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .frame(false)
+                                            .min_size(Vec2::new(0.0, 28.0));
+                                            if ui
+                                                .add(open)
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Open compose window")
+                                                .clicked()
+                                            {
+                                                self.compose_min = false;
+                                            }
+                                        });
+                                    });
+                            });
+                    } else if self.compose.is_some() && !self.settings_open {
+                        let screen = ui.ctx().content_rect().size();
+                        let size = if self.compose_full {
+                            Vec2::new((screen.x - 40.0).min(900.0), screen.y - 90.0)
+                        } else {
+                            Vec2::new((screen.x - 40.0).min(600.0), (screen.y - 110.0).min(640.0))
+                        };
+                        egui::Area::new(egui::Id::unique("lunamail_compose_window"))
+                            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -12.0))
+                            .show(ui.ctx(), |ui| {
+                                ui.set_min_size(size);
+                                ui.set_max_size(size);
+                                self.ui_compose_page(ui, &p);
+                            });
+                    }
+
                     egui::CentralPanel::default()
                         .frame(Frame::new().fill(p.bg).inner_margin(Margin::ZERO))
                         .show(ui, |ui| {
                             if self.settings_open {
                                 self.ui_settings_page(ui, &p);
-                            } else if self.compose.is_some() {
-                                self.ui_compose_page(ui, &p);
                             } else if self.settings.reading_pane && ui.available_width() > 760.0 {
                                 egui::Panel::left("lunamail_list_pane")
                                     .resizable(true)
@@ -7154,6 +8530,7 @@ impl eframe::App for LunaApp {
                 ));
             }
         }
+        Self::flush_clipboard_output(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

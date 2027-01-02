@@ -22,14 +22,18 @@ chrono.workspace = true
 directories.workspace = true
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-arboard = "3.7"
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 base64.workspace = true
 scraper = "0.20"
 litehtml = { version = "0.2.9", features = ["pixbuf", "email"] }
 open.workspace = true
 reqwest.workspace = true
+url.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+raw-window-handle = "0.6"
 ksni = { version = "0.4", features = ["blocking"] }
 notify-rust = { version = "4", default-features = false, features = ["z"] }
 

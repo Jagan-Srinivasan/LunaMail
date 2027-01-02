@@ -303,9 +303,26 @@ fn line_bounds_for_selection(text: &str, start_char: usize, end_char: usize) -> 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LineAction {
     ToggleBullet,
+    ToggleNumbered,
     ToggleQuote,
     Indent,
     Outdent,
+}
+
+/// Removes an ordered-list prefix such as `1. ` from a line.
+fn strip_numbered(line: &str) -> Option<&str> {
+    let mut end = 0usize;
+    for (i, c) in line.char_indices() {
+        if c.is_ascii_digit() {
+            end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    line[end..].strip_prefix(". ").map(|rest| rest)
 }
 
 /// Applies a line-based formatting action to every line touched by the
@@ -334,6 +351,28 @@ pub fn apply_line_action(
     let mut touched = false;
     let prefix = |l: &str, p: &str| l.starts_with(p);
     match action {
+        LineAction::ToggleNumbered => {
+            let idx: Vec<usize> = line_starts
+                .iter()
+                .enumerate()
+                .filter(|(_, (a, b))| *a <= last && *b >= first || (*a >= first && *a <= last))
+                .map(|(i, _)| i)
+                .collect();
+            let all = idx.iter().all(|&i| strip_numbered(&lines[i]).is_some());
+            let mut counter = 1usize;
+            for i in idx {
+                if all {
+                    lines[i] = strip_numbered(&lines[i]).unwrap_or(&lines[i]).to_string();
+                } else {
+                    let base = strip_numbered(&lines[i])
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| lines[i].clone());
+                    lines[i] = format!("{counter}. {base}");
+                    counter += 1;
+                }
+                touched = true;
+            }
+        }
         LineAction::ToggleBullet | LineAction::ToggleQuote => {
             let p = if action == LineAction::ToggleBullet {
                 BULLET_PREFIX
@@ -516,6 +555,29 @@ pub fn render_html(text: &str, spans: &[InlineSpan]) -> String {
                 i += 1;
             }
             body.push_str("</ul>");
+            continue;
+        }
+        if strip_numbered(trimmed).is_some() {
+            body.push_str(&format!(
+                "<ol style=\"margin:0 0 12px 0;padding-left:{}px;\">",
+                24 + indent_px
+            ));
+            while i < lines.len() {
+                let l = lines[i];
+                let t = l.trim_start_matches(' ');
+                let Some(rest) = strip_numbered(t) else {
+                    break;
+                };
+                let start = line_start_char + (l.chars().count() - rest.chars().count());
+                let end = line_start_char + l.chars().count();
+                body.push_str(&format!(
+                    "<li style=\"margin:0 0 4px 0;line-height:1.55;\">{}</li>",
+                    render_inline(text, spans, start, end)
+                ));
+                line_start_char += l.chars().count() + 1;
+                i += 1;
+            }
+            body.push_str("</ol>");
             continue;
         }
         if trimmed.starts_with(QUOTE_PREFIX) {

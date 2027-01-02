@@ -29,7 +29,13 @@ pub enum Command {
     ClearCache,
     RemoveAppData,
     Sync { notify: bool },
-    Search { query: String },
+    List {
+        key: String,
+        account_id: String,
+        label: Option<String>,
+        query: Option<String>,
+        page: Option<String>,
+    },
     SetPaused(bool),
     SetInterval(u64),
     SetCacheDays(u32),
@@ -53,6 +59,10 @@ pub enum Command {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub enum Event {
+    Listed {
+        key: String,
+        result: Result<(Vec<lunamail_core::models::ThreadSummary>, Option<String>), String>,
+    },
     SignInStatus(String),
     SignedIn(Account),
     SignInFailed(String),
@@ -279,41 +289,41 @@ pub fn spawn(state: SharedState, interval_secs: u64, cache_days: u32) -> Worker 
                                 }
                             }
                         }
-                        Command::Search { query } => {
-                            let accounts = state.db.accounts().unwrap_or_default();
+                        Command::List { key, account_id, label, query, page } => {
+                            let account = state.db.accounts().unwrap_or_default().into_iter().find(|a| a.id == account_id);
                             let st = state.clone();
                             let tx = evt_tx.clone();
                             tokio::spawn(async move {
-                                let _ = tx.send(Event::SyncProgress("Searching Gmail…".into()));
-                                for account in accounts {
-                                    let client = st.client(&account.id);
-                                    let mut page_token: Option<String> = None;
-                                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                                    loop {
-                                        match client.list_threads(None, Some(&query), 100, page_token.as_deref()).await {
-                                            Ok(list) => {
-                                                for tref in list.threads {
-                                                    if seen.insert(tref.id.clone()) {
-                                                        let _ = sync::refresh_thread(&st, &account, &tref.id).await;
-                                                        tokio::task::yield_now().await;
-                                                    }
-                                                }
-                                                page_token = list.next_page_token;
-                                                if page_token.is_none() {
-                                                    break;
-                                                }
+                                let Some(account) = account else { return };
+                                let client = st.client(&account.id);
+                                let result = match client.list_threads(label.as_deref(), query.as_deref(), 40, page.as_deref()).await {
+                                    Ok(list) => {
+                                        let mut rows = Vec::new();
+                                        let mut failed = None;
+                                        // Small batches keep within Gmail's per-user rate limit.
+                                        for chunk in list.threads.chunks(6) {
+                                            let mut set = tokio::task::JoinSet::new();
+                                            for t in chunk {
+                                                let (st, account, id) = (st.clone(), account.clone(), t.id.clone());
+                                                set.spawn(async move { sync::refresh_thread(&st, &account, &id).await });
                                             }
-                                            Err(e) => {
-                                                if e.is_auth() {
+                                            while let Some(r) = set.join_next().await {
+                                                match r {
+                                                    Ok(Ok(d)) => rows.push(d.summary),
+                                                    Ok(Err(e)) => failed = Some(e),
+                                                    Err(e) => failed = Some(e.to_string()),
                                                 }
-                                                break;
                                             }
                                         }
-                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                        // A partly failed page is retried as a whole.
+                                        match failed {
+                                            Some(e) => Err(e),
+                                            None => Ok((rows, list.next_page_token)),
+                                        }
                                     }
-                                }
-                                let _ = tx.send(Event::SyncIdle);
-                                let _ = tx.send(Event::Refresh);
+                                    Err(e) => Err(e.to_string()),
+                                };
+                                let _ = tx.send(Event::Listed { key, result });
                             });
                         }
                         Command::SetPaused(p) => {

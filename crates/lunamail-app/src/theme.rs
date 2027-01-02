@@ -183,6 +183,8 @@ pub fn load_fonts(ctx: &Context) {
             "../../../assets/NotoColorEmoji.ttf"
         ))),
     );
+    // Emoji-only family, so the picker never falls back to monochrome glyphs.
+    fonts.families.insert(FontFamily::Name("emoji".into()), vec!["luna-emoji".into()]);
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         if let Some(list) = fonts.families.get_mut(&family) {
             list.push("luna-emoji".into());

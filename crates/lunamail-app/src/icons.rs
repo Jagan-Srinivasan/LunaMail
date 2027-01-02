@@ -1,12 +1,16 @@
 //! Outline icons drawn on a 20x20 grid, so they look the same on every system.
 
-use eframe::egui::{epaint::PathShape, Color32, Painter, Pos2, Shape, Stroke, Vec2};
+use eframe::egui::{
+    epaint::PathShape, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Icon {
     Menu, Inbox, Star, StarFilled, Send, Draft, Mail, MailOpen, Spam, Trash, Compose,
     Archive, Refresh, Settings, Sun, Moon, Back, Reply, Forward, Close, Attach,
     Filter, MoreVert, Label, Smile, Pane,
+    Minimize, PopOut, Link, ListBullet, ListNumbered, Quote, Indent, Outdent,
+    Clock, Save, Check, ChevronDown, People,
 }
 
 pub fn draw(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
@@ -175,6 +179,84 @@ pub fn draw(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
             painter.circle_filled(at(7.3, 8.2), 1.1 * k, color);
             painter.circle_filled(at(12.7, 8.2), 1.1 * k, color);
             arc(10.0, 10.0, 4.0, 25.0, 155.0);
+        }
+        Icon::Minimize => {
+            line(&[(5.0, 10.5), (15.0, 10.5)]);
+        }
+        Icon::PopOut => {
+            line(&[(9.0, 4.5), (4.5, 4.5), (4.5, 15.5), (15.5, 15.5), (15.5, 11.0)]);
+            line(&[(9.5, 10.5), (15.5, 4.5)]);
+            line(&[(11.5, 4.5), (15.5, 4.5), (15.5, 8.5)]);
+        }
+        Icon::Link => {
+            arc(7.5, 10.0, 3.4, 45.0, 315.0);
+            arc(12.5, 10.0, 3.4, -135.0, 135.0);
+        }
+        Icon::ListBullet => {
+            for y in [5.0, 10.0, 15.0] {
+                painter.circle_filled(at(4.5, y), 1.2 * k, color);
+                line(&[(8.0, y), (17.0, y)]);
+            }
+        }
+        Icon::ListNumbered => {
+            let labels = ["1", "2", "3"];
+            for (i, y) in [5.0, 10.0, 15.0].iter().enumerate() {
+                painter.text(
+                    at(4.8, *y),
+                    Align2::CENTER_CENTER,
+                    labels[i],
+                    FontId::proportional(6.6 * k),
+                    color,
+                );
+                line(&[(8.0, *y), (17.0, *y)]);
+            }
+        }
+        Icon::Quote => {
+            for x in [4.5_f32, 11.0] {
+                painter.rect_filled(
+                    Rect::from_min_size(at(x, 7.5), Vec2::new(4.2 * k, 4.0 * k)),
+                    1.2 * k,
+                    color,
+                );
+                painter.add(Shape::convex_polygon(
+                    pts(&[(x, 11.5), (x + 2.0, 11.5), (x + 0.4, 14.5)]),
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        Icon::Indent => {
+            line(&[(3.0, 5.0), (17.0, 5.0)]);
+            line(&[(10.0, 10.0), (17.0, 10.0)]);
+            line(&[(3.0, 15.0), (17.0, 15.0)]);
+            line(&[(3.0, 7.8), (6.4, 10.0), (3.0, 12.2)]);
+        }
+        Icon::Outdent => {
+            line(&[(3.0, 5.0), (17.0, 5.0)]);
+            line(&[(10.0, 10.0), (17.0, 10.0)]);
+            line(&[(3.0, 15.0), (17.0, 15.0)]);
+            line(&[(6.4, 7.8), (3.0, 10.0), (6.4, 12.2)]);
+        }
+        Icon::Clock => {
+            painter.circle_stroke(at(10.0, 10.0), 7.0 * k, stroke);
+            line(&[(10.0, 6.0), (10.0, 10.0), (13.0, 11.5)]);
+        }
+        Icon::Save => {
+            closed(&[(4.0, 3.5), (14.0, 3.5), (16.5, 6.0), (16.5, 16.5), (4.0, 16.5)]);
+            line(&[(7.0, 3.5), (7.0, 8.0), (13.0, 8.0), (13.0, 3.5)]);
+            line(&[(7.0, 16.5), (7.0, 11.5), (13.5, 11.5), (13.5, 16.5)]);
+        }
+        Icon::Check => {
+            line(&[(4.0, 10.5), (8.5, 15.0), (16.0, 5.5)]);
+        }
+        Icon::ChevronDown => {
+            line(&[(5.5, 8.0), (10.0, 12.5), (14.5, 8.0)]);
+        }
+        Icon::People => {
+            painter.circle_stroke(at(7.5, 7.0), 3.0 * k, stroke);
+            arc(7.5, 16.5, 5.0, 180.0, 360.0);
+            arc(13.5, 7.0, 2.6, -90.0, 90.0);
+            arc(13.5, 16.5, 4.5, 280.0, 360.0);
         }
     }
 }

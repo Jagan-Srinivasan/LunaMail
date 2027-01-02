@@ -503,7 +503,25 @@ pub fn build_raw_message(msg: &OutgoingMessage) -> Vec<u8> {
 
     let boundary = format!("lunamail-{}", uuid::Uuid::new_v4().simple());
     let alt_boundary = format!("lunamail-alt-{}", uuid::Uuid::new_v4().simple());
-    let html = msg.body_html.as_deref().filter(|h| !h.trim().is_empty());
+    // "[image: name]" in the text places that attachment inside the HTML body.
+    let mut rich = msg.body_html.clone();
+    let mut inline = std::collections::HashMap::new();
+    if let Some(h) = rich.as_mut() {
+        for (i, att) in msg.attachments.iter().enumerate() {
+            let name = att.filename.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let marker = format!("[image: {name}]");
+            if h.contains(&marker) {
+                let cid = format!("inline{i}@lunamail");
+                *h = h.replace(&marker, &format!("<img src=\"cid:{cid}\" style=\"max-width:100%\">"));
+                inline.insert(i, cid);
+            }
+        }
+    }
+    let html = rich.as_deref().filter(|h| !h.trim().is_empty());
+    let mut plain = msg.body.clone();
+    for i in inline.keys() {
+        plain = plain.replace(&format!("[image: {}]", msg.attachments[*i].filename), "(image)");
+    }
     let mut body_part = String::new();
     if let Some(html) = html {
         body_part.push_str(&format!(
@@ -512,7 +530,7 @@ pub fn build_raw_message(msg: &OutgoingMessage) -> Vec<u8> {
         body_part.push_str(&format!("--{alt_boundary}\r\n"));
         body_part.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
         body_part.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-        body_part.push_str(&wrap_base64(msg.body.as_bytes()));
+        body_part.push_str(&wrap_base64(plain.as_bytes()));
         body_part.push_str("\r\n");
         body_part.push_str(&format!("--{alt_boundary}\r\n"));
         body_part.push_str("Content-Type: text/html; charset=UTF-8\r\n");
@@ -523,7 +541,7 @@ pub fn build_raw_message(msg: &OutgoingMessage) -> Vec<u8> {
     } else {
         body_part.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
         body_part.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-        body_part.push_str(&wrap_base64(msg.body.as_bytes()));
+        body_part.push_str(&wrap_base64(plain.as_bytes()));
     }
     if msg.attachments.is_empty() {
         out.push_str(&body_part);
@@ -536,7 +554,7 @@ pub fn build_raw_message(msg: &OutgoingMessage) -> Vec<u8> {
         if !body_part.ends_with("\r\n") {
             out.push_str("\r\n");
         }
-        for att in &msg.attachments {
+        for (i, att) in msg.attachments.iter().enumerate() {
             let mime = if att.mime.is_empty() {
                 mime_guess::from_path(&att.filename)
                     .first_or_octet_stream()
@@ -551,8 +569,15 @@ pub fn build_raw_message(msg: &OutgoingMessage) -> Vec<u8> {
                 encode_header(&name)
             ));
             out.push_str("Content-Transfer-Encoding: base64\r\n");
+            let disposition = match inline.get(&i) {
+                Some(cid) => {
+                    out.push_str(&format!("Content-ID: <{cid}>\r\n"));
+                    "inline"
+                }
+                None => "attachment",
+            };
             out.push_str(&format!(
-                "Content-Disposition: attachment; filename=\"{}\"\r\n\r\n",
+                "Content-Disposition: {disposition}; filename=\"{}\"\r\n\r\n",
                 encode_header(&name)
             ));
             out.push_str(&wrap_base64(&att.data));

@@ -291,6 +291,9 @@ impl GmailClient {
                 url.push_str(&urlencoding(q));
             }
         }
+        if matches!(label_id, Some("SPAM" | "TRASH")) || query.is_some_and(|q| q.contains("in:anywhere")) {
+            url.push_str("&includeSpamTrash=true");
+        }
         if let Some(t) = page_token {
             url.push_str("&pageToken=");
             url.push_str(&urlencoding(t));
