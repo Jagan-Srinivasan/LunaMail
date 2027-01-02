@@ -2311,16 +2311,21 @@ impl LunaApp {
                 }
 
                 if self.settings.sidebar_more {
-                    let more_items: [(Selection, &str, Icon, u32); 8] = [
+                    let has_custom_labels = labels
+                        .iter()
+                        .any(|l| l.kind == LabelKind::User && is_visible_label(&l.id, &l.name));
+                    let mut more_items: Vec<(Selection, &str, Icon, u32)> = vec![
                         (Selection::Important, "Important", Icon::Star, 0),
                         (Selection::Scheduled, "Scheduled", Icon::MailOpen, 0),
                         (Selection::AllMail, "All Mail", Icon::Mail, 0),
                         (Selection::Spam, "Spam", Icon::Spam, count_for("SPAM")),
                         (Selection::Trash, "Bin", Icon::Trash, 0),
                         (Selection::Inbox, "Manage subscriptions", Icon::Label, 0),
-                        (Selection::Inbox, "Manage labels", Icon::Label, 0),
-                        (Selection::Inbox, "Create new label", Icon::Label, 0),
                     ];
+                    if has_custom_labels {
+                        more_items.push((Selection::Inbox, "Manage labels", Icon::Label, 0));
+                        more_items.push((Selection::Inbox, "Create new label", Icon::Label, 0));
+                    }
                     for (sel, name, icon, count) in more_items {
                         let selected = self.folder == sel;
                         let mut clicked = false;
