@@ -2,7 +2,10 @@ use crate::compose;
 use crate::html_view;
 use crate::icons::{self, Icon};
 use crate::notify;
-use crate::settings::{Settings, ThemeMode};
+use crate::settings::{
+    Settings, ThemeMode, CACHE_DAY_OPTIONS, DEFAULT_TRACKPAD_SCROLL_SPEED,
+    DEFAULT_WHEEL_SCROLL_SPEED, TRACKPAD_SCROLL_RANGE, WHEEL_SCROLL_RANGE,
+};
 use crate::theme::{self, Palette};
 use crate::tray::TrayHandle;
 use crate::worker::{Command, Event, TrayAction};
@@ -481,6 +484,127 @@ enum RowAction {
     Trash(String),
 }
 
+/// Cached card heights for one thread in the reader.
+struct ReaderHeights {
+    width: f32,
+    keys: Vec<(usize, usize, u32)>,
+    heights: Vec<f32>,
+}
+
+/// Fallback wheel pixels per line when the configured line scroll speed is not valid.
+const SMOOTH_LINE_PX: f32 = 170.0;
+
+/// Direct scrolling that follows the wheel, trackpad and momentum like a
+/// scroll-bar drag: the view moves as soon as input arrives, with no glide lag.
+struct SmoothScroll {
+    current: f32,
+    max: f32,
+    viewport: f32,
+    applied: bool,
+}
+
+impl Default for SmoothScroll {
+    fn default() -> Self {
+        Self {
+            current: 0.0,
+            max: 0.0,
+            viewport: 0.0,
+            applied: false,
+        }
+    }
+}
+
+impl SmoothScroll {
+    fn pump(&mut self, ui: &Ui, hovered: bool, touchpad_scale: f32) {
+        self.applied = false;
+        // Follow the configured line scroll speed, so user sensitivity is kept.
+        let line_px = ui.ctx().options(|o| o.input_options.line_scroll_speed);
+        let line_px = if line_px.is_finite() && line_px > 0.0 {
+            line_px
+        } else {
+            SMOOTH_LINE_PX
+        };
+        let page_px = if self.viewport.is_finite() && self.viewport > 0.0 {
+            self.viewport
+        } else {
+            400.0
+        };
+        if hovered {
+            ui.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        phase,
+                        source,
+                        modifiers,
+                    } = event
+                    {
+                        if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
+                            continue;
+                        }
+                        if modifiers.shift || modifiers.alt {
+                            continue;
+                        }
+                        // Positive Y moves content down, which scrolls toward the top.
+                        let down = match unit {
+                            egui::MouseWheelUnit::Point => -delta.y,
+                            egui::MouseWheelUnit::Line => -delta.y * line_px,
+                            egui::MouseWheelUnit::Page => -delta.y * page_px,
+                        };
+                        // On Linux and Windows egui reports trackpad events with an
+                        // unknown source. A pixel delta or a fractional line delta
+                        // comes from a touchpad, so apply the trackpad speed there.
+                        let touchpad = match unit {
+                            egui::MouseWheelUnit::Point => matches!(
+                                source,
+                                egui::MouseWheelSource::Trackpad
+                                    | egui::MouseWheelSource::Momentum
+                                    | egui::MouseWheelSource::Unknown
+                            ),
+                            egui::MouseWheelUnit::Line => {
+                                matches!(source, egui::MouseWheelSource::Trackpad)
+                                    || (matches!(source, egui::MouseWheelSource::Unknown)
+                                        && delta.y.fract() != 0.0)
+                            }
+                            egui::MouseWheelUnit::Page => false,
+                        };
+                        if touchpad {
+                            self.follow_direct(down * touchpad_scale);
+                        } else {
+                            self.follow_direct(down);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Move the view at once by the input delta, clamped to the content bounds.
+    fn follow_direct(&mut self, delta: f32) {
+        if self.applied && delta == 0.0 {
+            return;
+        }
+        let max = self.max.max(0.0);
+        self.current = (self.current + delta).clamp(0.0, max);
+        self.applied = true;
+    }
+
+    /// Offset to force on the scroll area this frame, if we are driving it.
+    fn applied_offset(&self) -> Option<f32> {
+        self.applied.then_some(self.current)
+    }
+
+    /// Follow any scroll change made by other means (scroll bar, focus, scroll-to).
+    fn finish(&mut self, offset: f32, content: f32, viewport: f32) {
+        self.viewport = viewport;
+        self.max = (content - viewport).max(0.0);
+        if !self.applied || (offset - self.current).abs() > 1.0 {
+            self.current = offset.clamp(0.0, self.max);
+        }
+    }
+}
+
 pub struct LunaApp {
     /// Dropdown filter used outside search.
     section_filter: SectionFilter,
@@ -539,8 +663,20 @@ pub struct LunaApp {
     sidebar_collapsed: bool,
     images: html_view::ImageStore,
     avatars: crate::avatars::AvatarStore,
+    /// Measured heights of reader message cards, so off-screen cards are skipped.
+    reader_heights: std::collections::HashMap<String, ReaderHeights>,
+    inbox_scroll: SmoothScroll,
+    reader_scroll: SmoothScroll,
     /// Raw source shown by "Show original" in the reader.
     reader_original: Option<String>,
+    /// Action waiting for a second click in the Storage card.
+    storage_confirm: Option<StorageConfirm>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageConfirm {
+    SignOut,
+    RemoveAppData,
 }
 
 impl LunaApp {
@@ -609,7 +745,11 @@ impl LunaApp {
             sidebar_collapsed,
             images: html_view::ImageStore::new(),
             avatars: crate::avatars::AvatarStore::new(),
+            reader_heights: std::collections::HashMap::new(),
+            inbox_scroll: SmoothScroll::default(),
+            reader_scroll: SmoothScroll::default(),
             reader_original: None,
+            storage_confirm: None,
         };
         app.reload();
         app
@@ -951,6 +1091,15 @@ impl LunaApp {
                 SectionFilter::To => thread_to_matches(t, &self.to_filter),
             });
         }
+        // Trashed and spam threads belong only in their own folders. Hide them
+        // from Starred, Sent, Drafts, custom labels and All Mail.
+        if !searching && !matches!(self.folder, Selection::Trash | Selection::Spam) {
+            self.threads.retain(|t| {
+                !t.label_ids
+                    .iter()
+                    .any(|l| l == "TRASH" || l == "SPAM")
+            });
+        }
         let blocked = self.settings.blocked_senders.clone();
         if !blocked.is_empty() {
             self.threads.retain(|t| {
@@ -1048,6 +1197,30 @@ impl LunaApp {
         }
     }
 
+    /// Close Compose when the user goes to another folder from the sidebar.
+    fn close_compose_for_navigation(&mut self) {
+        if self.compose.as_ref().is_some_and(|c| c.sending) {
+            return;
+        }
+        let Some(comp) = self.compose.take() else { return };
+        if comp.has_content() {
+            let snap = comp.snapshot();
+            if snap != comp.saved_snapshot {
+                self.send(Command::SaveDraft {
+                    request: comp.request,
+                    account_id: comp.account_id.clone(),
+                    draft: outgoing_from_ui(&comp.draft, &comp.spans),
+                });
+            }
+            self.toast("Draft saved", false);
+        } else if let Some(id) = comp.draft.editing_draft_id.clone() {
+            self.send(Command::DeleteDraft {
+                account_id: comp.account_id.clone(),
+                draft_id: id,
+            });
+        }
+    }
+
     fn open_compose(&mut self, draft: Draft, account_id: String) {
         let request = self.next_request;
         self.next_request += 1;
@@ -1124,6 +1297,23 @@ impl LunaApp {
                 }
                 Event::SignInFailed(err) => {
                     self.login = LoginState::Error(err);
+                }
+                Event::AppDataRemoved => {
+                    self.settings = Settings::default();
+                    self.last_theme_key = None;
+                    self.accounts.clear();
+                    self.active_account = None;
+                    self.labels.clear();
+                    self.threads.clear();
+                    self.selected = None;
+                    self.selected_id = None;
+                    self.compose = None;
+                    self.images = html_view::ImageStore::new();
+                    self.avatars = crate::avatars::AvatarStore::new();
+                    self.reader_heights.clear();
+                    self.storage_confirm = None;
+                    self.needs_refresh = true;
+                    self.toast("App data and config removed".to_string(), false);
                 }
                 Event::SyncStarted { .. } => {
                     crate::widget::set_sync_status(true, None);
@@ -2035,7 +2225,7 @@ impl LunaApp {
                             clicked = true;
                         }
                     });
-                    if clicked && !selected {
+                    if clicked && (!selected || self.settings_open || self.compose.is_some()) {
                         new_folder = Some(sel);
                     }
                 }
@@ -2060,6 +2250,7 @@ impl LunaApp {
             self.selected = None;
             self.selected_id = None;
             self.settings_open = false;
+            self.close_compose_for_navigation();
             self.search.clear();
             self.search_opts.clear();
             self.remote_query = None;
@@ -2131,7 +2322,7 @@ impl LunaApp {
                     if self
                         .nav_icon_row(ui, p, icon, count, selected, &tip)
                         .clicked()
-                        && !selected
+                        && (!selected || self.settings_open || self.compose.is_some())
                     {
                         new_folder = Some(sel);
                     }
@@ -2154,11 +2345,13 @@ impl LunaApp {
             self.selected = None;
             self.selected_id = None;
             self.settings_open = false;
+            self.close_compose_for_navigation();
             self.search.clear();
             self.search_opts.clear();
             self.remote_query = None;
             self.section_filter = SectionFilter::All;
             self.checked.clear();
+
             self.needs_refresh = true;
         }
     }
@@ -2260,26 +2453,58 @@ impl LunaApp {
         p: &Palette,
         searching: bool,
         show_count: bool,
+        icon_only: bool,
     ) {
         if !searching {
-            if ui
-                .selectable_label(self.settings.reading_pane, "Reading pane")
-                .clicked()
-            {
-                self.settings.reading_pane = !self.settings.reading_pane;
-                self.settings.save();
-            }
-            ui.add_space(4.0);
-            let label = format!("Filter: {}", self.section_filter.label());
-            let resp = ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(12.0).color(p.text))
+            let filter_label = format!("Filter: {}", self.section_filter.label());
+            let resp = if icon_only {
+                let active = self.settings.reading_pane;
+                let (rect, rp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                if active {
+                    ui.painter().rect_filled(
+                        rect.shrink(1.0),
+                        CornerRadius::same(14),
+                        p.accent_soft,
+                    );
+                } else if rp.hovered() {
+                    ui.painter().circle_filled(rect.center(), 15.0, p.hover);
+                }
+                icons::draw(
+                    ui.painter(),
+                    Icon::Pane,
+                    rect.center(),
+                    18.0,
+                    if active { p.accent } else { p.text_dim },
+                );
+                if rp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Reading pane")
+                    .clicked()
+                {
+                    self.settings.reading_pane = !self.settings.reading_pane;
+                    self.settings.save();
+                }
+                ui.add_space(2.0);
+                icon_button(ui, p, Icon::Filter)
+                    .on_hover_text(filter_label)
+            } else {
+                if ui
+                    .selectable_label(self.settings.reading_pane, "Reading pane")
+                    .clicked()
+                {
+                    self.settings.reading_pane = !self.settings.reading_pane;
+                    self.settings.save();
+                }
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Button::new(RichText::new(filter_label).size(12.0).color(p.text))
                         .fill(p.surface_alt)
                         .corner_radius(CornerRadius::same(14))
                         .min_size(Vec2::new(0.0, 26.0)),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Choose the filter for this section");
+                .on_hover_text("Choose the filter for this section")
+            };
             egui::Popup::menu(&resp).show(|ui| {
                 ui.set_min_width(170.0);
                 for filter in SectionFilter::ALL {
@@ -2295,16 +2520,18 @@ impl LunaApp {
             });
         }
         if show_count {
-            ui.add_space(8.0);
             let n = self.threads.len();
-            ui.label(
-                RichText::new(format!(
-                    "{n} conversation{}",
-                    if n == 1 { "" } else { "s" }
-                ))
-                .size(12.0)
-                .color(p.text_faint),
-            );
+            let count_text = format!("{n} conversation{}", if n == 1 { "" } else { "s" });
+            if icon_only {
+                icon_button(ui, p, Icon::Mail).on_hover_text(count_text);
+            } else {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(count_text)
+                        .size(12.0)
+                        .color(p.text_faint),
+                );
+            }
         }
     }
 
@@ -2368,41 +2595,42 @@ impl LunaApp {
             let aresp = aresp
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text("Select conversations");
-            let threads_snapshot = self.threads.clone();
+            let threads_ref = &self.threads;
+            let checked_ref = &mut self.checked;
             egui::Popup::menu(&aresp).show(|ui| {
                 ui.set_min_width(130.0);
                 for label in ["All", "None", "Read", "Unread", "Starred", "Unstarred"] {
                     if ui.button(label).clicked() {
                         match label {
                             "All" => {
-                                for t in &threads_snapshot {
-                                    self.checked.insert(t.id.clone());
+                                for t in threads_ref {
+                                    checked_ref.insert(t.id.clone());
                                 }
                             }
-                            "None" => self.checked.clear(),
+                            "None" => checked_ref.clear(),
                             "Read" => {
-                                self.checked = threads_snapshot
+                                *checked_ref = threads_ref
                                     .iter()
                                     .filter(|t| !t.unread)
                                     .map(|t| t.id.clone())
                                     .collect();
                             }
                             "Unread" => {
-                                self.checked = threads_snapshot
+                                *checked_ref = threads_ref
                                     .iter()
                                     .filter(|t| t.unread)
                                     .map(|t| t.id.clone())
                                     .collect();
                             }
                             "Starred" => {
-                                self.checked = threads_snapshot
+                                *checked_ref = threads_ref
                                     .iter()
                                     .filter(|t| t.starred)
                                     .map(|t| t.id.clone())
                                     .collect();
                             }
                             "Unstarred" => {
-                                self.checked = threads_snapshot
+                                *checked_ref = threads_ref
                                     .iter()
                                     .filter(|t| !t.starred)
                                     .map(|t| t.id.clone())
@@ -2462,34 +2690,13 @@ impl LunaApp {
                     );
                 }
             });
-            if !compact_toolbar {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(6.0);
-                    self.toolbar_right_controls(ui, p, searching, true);
-                });
-            } else {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    let n = self.threads.len();
-                    ui.label(
-                        RichText::new(format!(
-                            "{n} conversation{}",
-                            if n == 1 { "" } else { "s" }
-                        ))
-                        .size(12.0)
-                        .color(p.text_faint),
-                    );
-                });
-            }
-        });
-        if compact_toolbar && !searching {
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(6.0);
-                    self.toolbar_right_controls(ui, p, searching, false);
-                });
+            // Keep every toolbar control on one line. In a narrow pane the
+            // right-side controls become icons instead of text labels.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(if compact_toolbar { 4.0 } else { 6.0 });
+                self.toolbar_right_controls(ui, p, searching, true, compact_toolbar);
             });
-        }
+        });
         if let Some(bulk) = toolbar_action {
             self.apply_bulk_action(bulk);
         }
@@ -2532,9 +2739,11 @@ impl LunaApp {
         ui.add_space(4.0);
         divider(ui, p, 0.0);
 
-        let threads = self.threads.clone();
+        // Take the list out so each frame does not clone every thread while scrolling.
+        let threads = std::mem::take(&mut self.threads);
         let mut action: Option<RowAction> = None;
         if threads.is_empty() {
+            self.threads = threads;
             ui.add_space(66.0);
             ui.vertical_centered(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(88.0), Sense::hover());
@@ -2572,10 +2781,21 @@ impl LunaApp {
         }
 
         let row_h = if ui.available_width() < 640.0 { 64.0 } else { 48.0 };
-        ScrollArea::vertical()
+        let hover_rect = ui.available_rect_before_wrap();
+        let hovered = ui.rect_contains_pointer(hover_rect);
+        self.inbox_scroll
+            .pump(ui, hovered, self.settings.trackpad_scroll_speed);
+        let mut inbox_area = ScrollArea::vertical()
             .id_salt("thread_list")
             .auto_shrink([false, false])
-            .show_rows(ui, row_h, threads.len(), |ui, range| {
+            .scroll_source(egui::scroll_area::ScrollSource {
+                mouse_wheel: false,
+                ..Default::default()
+            });
+        if let Some(offset) = self.inbox_scroll.applied_offset() {
+            inbox_area = inbox_area.vertical_scroll_offset(offset);
+        }
+        let inbox_out = inbox_area.show_rows(ui, row_h, threads.len(), |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for t in &threads[range] {
                     let selected = self.selected_id.as_deref() == Some(t.id.as_str());
@@ -2768,6 +2988,12 @@ impl LunaApp {
                     }
                 }
             });
+        self.inbox_scroll.finish(
+            inbox_out.state.clamped_offset().y,
+            inbox_out.content_size.y,
+            inbox_out.inner_rect.height(),
+        );
+        self.threads = threads;
         if let Some(act) = action {
             let find = |id: &str, threads: &[ThreadSummary]| -> Option<(String, String)> {
                 threads
@@ -2816,7 +3042,8 @@ impl LunaApp {
 
     fn ui_reader(&mut self, ui: &mut Ui, p: &Palette, show_back: bool) {
         ui.add_space(10.0);
-        let Some(detail) = self.selected.clone() else {
+        // Take the thread out so each frame does not clone all message bodies.
+        let Some(detail) = self.selected.take() else {
             ui.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
                 ui.vertical_centered(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(104.0), Sense::hover());
@@ -2850,7 +3077,10 @@ impl LunaApp {
             .iter()
             .find(|a| a.id == detail.summary.account_id)
             .cloned();
-        let Some(account) = account else { return };
+        let Some(account) = account else {
+            self.selected = Some(detail);
+            return;
+        };
 
         // Build actions to run after drawing (cannot borrow self mutably inside closures).
         let mut action: Option<Box<dyn FnOnce(&mut Self)>> = None;
@@ -3119,10 +3349,23 @@ impl LunaApp {
         });
         ui.add_space(2.0);
 
-        ScrollArea::vertical()
+        let cached_heights = self.reader_heights.remove(&detail.summary.id);
+        let reader_hover_rect = ui.available_rect_before_wrap();
+        let reader_hovered = ui.rect_contains_pointer(reader_hover_rect);
+        self.reader_scroll
+            .pump(ui, reader_hovered, self.settings.trackpad_scroll_speed);
+        let mut reader_area = ScrollArea::vertical()
             .id_salt("reader_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .scroll_source(egui::scroll_area::ScrollSource {
+                mouse_wheel: false,
+                ..Default::default()
+            });
+        if let Some(offset) = self.reader_scroll.applied_offset() {
+            reader_area = reader_area.vertical_scroll_offset(offset);
+        }
+        let reader_heights_out = reader_area.show_viewport(ui, |ui, viewport| {
+                let origin_y = ui.max_rect().top();
                 let avail = ui.available_width();
                 let outer_pad = if avail < 900.0 { 10.0 } else { 24.0 };
                 let content_w = (avail - outer_pad * 2.0).clamp(280.0, 980.0);
@@ -3142,8 +3385,39 @@ impl LunaApp {
                             .wrap(),
                         );
                         ui.add_space(14.0);
-                        let messages = detail.messages.clone();
+                        let messages = &detail.messages;
+                        let view_top = origin_y + viewport.min.y - 240.0;
+                        let view_bottom = origin_y + viewport.max.y + 240.0;
+                        let keys: Vec<(usize, usize, u32)> = messages
+                            .iter()
+                            .map(|m| {
+                                let h = self
+                                    .images
+                                    .rendered_height(&m.id)
+                                    .map(f32::to_bits)
+                                    .unwrap_or(0);
+                                (m.body_text.len(), m.body_html.as_deref().map_or(0, str::len), h)
+                            })
+                            .collect();
+                        let cached = cached_heights
+                            .as_ref()
+                            .filter(|c| (c.width - content_w).abs() < 0.5 && c.keys == keys);
+                        let mut measured: Vec<f32> = Vec::with_capacity(messages.len());
                         for (idx, msg) in messages.iter().enumerate() {
+                            let before = ui.cursor().top();
+                            let card_height = cached.and_then(|c| c.heights.get(idx).copied());
+                            if let Some(h) = card_height
+                                .filter(|h| before + h < view_top || before > view_bottom)
+                            {
+                                // Off-screen: advance past the card without drawing it.
+                                ui.add_space(h.max(0.0));
+                                measured.push(ui.cursor().top() - before);
+                                if idx + 1 < messages.len() {
+                                    ui.add_space(14.0);
+                                }
+                                continue;
+                            }
+                            ui.push_id(msg.id.as_str(), |ui| {
                             let card_fill = p.surface;
                             Frame::new()
                                 .fill(card_fill)
@@ -3500,10 +3774,17 @@ impl LunaApp {
                                             });
                                     }
                                 });
+                            });
+                            measured.push(ui.cursor().top() - before);
                             if idx + 1 < messages.len() {
                                 ui.add_space(14.0);
                             }
                         }
+                        let measured = (measured.len() == messages.len()).then_some(ReaderHeights {
+                            width: content_w,
+                            keys,
+                            heights: measured,
+                        });
                         if let Some(orig) = self.reader_original.clone() {
                             ui.add_space(12.0);
                             Frame::new()
@@ -3546,9 +3827,22 @@ impl LunaApp {
                                 });
                         }
                         ui.add_space(24.0);
-                    });
-                });
+                        measured
+                    })
+                })
+                .inner
             });
+        self.reader_scroll.finish(
+            reader_heights_out.state.clamped_offset().y,
+            reader_heights_out.content_size.y,
+            reader_heights_out.inner_rect.height(),
+        );
+        if let Some(cache) = reader_heights_out.inner.inner {
+            if self.reader_heights.len() > 24 {
+                self.reader_heights.clear();
+            }
+            self.reader_heights.insert(detail.summary.id.clone(), cache);
+        }
 
         // Gmail-style bottom action bar: Reply, Forward, emoji reaction.
         ui.add_space(4.0);
@@ -3596,6 +3890,7 @@ impl LunaApp {
         });
         ui.add_space(6.0);
 
+        self.selected = Some(detail);
         if let Some(f) = action {
             f(self);
         }
@@ -3688,10 +3983,11 @@ impl LunaApp {
                         divider(ui, p, 0.0);
 
                         // Recipient section: To, optional Cc/Bcc.
-                        recipient_row(ui, p, &mut comp, RecipientField::To, pad_x, compact);
+                        let remote_pictures = self.settings.sender_pictures;
+                        recipient_row(ui, p, &mut comp, &mut self.avatars, remote_pictures, RecipientField::To, pad_x, compact);
                         if comp.show_cc {
-                            recipient_row(ui, p, &mut comp, RecipientField::Cc, pad_x, compact);
-                            recipient_row(ui, p, &mut comp, RecipientField::Bcc, pad_x, compact);
+                            recipient_row(ui, p, &mut comp, &mut self.avatars, remote_pictures, RecipientField::Cc, pad_x, compact);
+                            recipient_row(ui, p, &mut comp, &mut self.avatars, remote_pictures, RecipientField::Bcc, pad_x, compact);
                         }
                         divider(ui, p, pad_x);
 
@@ -4365,9 +4661,11 @@ impl LunaApp {
             .id_salt("settings_page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Use the full window width with small side margins, so the
+                // cards do not leave large empty areas on wide windows.
                 let avail_w = ui.available_width();
-                let page_w = (avail_w - 40.0).min(760.0).max(280.0);
-                let side = ((avail_w - page_w) * 0.5).max(20.0);
+                let page_w = (avail_w - 48.0).min(1120.0).max(280.0);
+                let side = ((avail_w - page_w) * 0.5).max(16.0);
                 ui.horizontal(|ui| {
                     ui.add_space(side);
                     ui.vertical(|ui| {
@@ -4516,6 +4814,74 @@ impl LunaApp {
                         });
                         ui.add_space(14.0);
 
+                        // Scrolling
+                        settings_card(ui, p, "Scrolling", |ui| {
+                            let slider_w = (ui.available_width() - 96.0).max(160.0);
+                            ui.label(RichText::new("Mouse wheel speed").size(12.5).color(p.text_dim));
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_sized(
+                                        [slider_w, 24.0],
+                                        egui::Slider::new(
+                                            &mut self.settings.wheel_scroll_speed,
+                                            WHEEL_SCROLL_RANGE,
+                                        )
+                                        .logarithmic(true)
+                                        .suffix(" px"),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.wheel_scroll_speed = self
+                                        .settings
+                                        .wheel_scroll_speed
+                                        .clamp(*WHEEL_SCROLL_RANGE.start(), *WHEEL_SCROLL_RANGE.end());
+                                    self.settings.save();
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("Reset").frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.wheel_scroll_speed = DEFAULT_WHEEL_SCROLL_SPEED;
+                                    self.settings.save();
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Trackpad speed").size(12.5).color(p.text_dim));
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_sized(
+                                        [slider_w, 24.0],
+                                        egui::Slider::new(
+                                            &mut self.settings.trackpad_scroll_speed,
+                                            TRACKPAD_SCROLL_RANGE,
+                                        )
+                                        .logarithmic(true)
+                                        .suffix("x"),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.trackpad_scroll_speed = self
+                                        .settings
+                                        .trackpad_scroll_speed
+                                        .clamp(*TRACKPAD_SCROLL_RANGE.start(), *TRACKPAD_SCROLL_RANGE.end());
+                                    self.settings.save();
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("Reset").frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.trackpad_scroll_speed =
+                                        DEFAULT_TRACKPAD_SCROLL_SPEED;
+                                    self.settings.save();
+                                }
+                            });
+                        });
+                        ui.add_space(14.0);
+
                         // Advanced behaviour
                         settings_card(ui, p, "Advanced", |ui| {
                             if ui.checkbox(&mut self.settings.start_minimized, "Start minimized to the system tray").changed() {
@@ -4608,6 +4974,7 @@ impl LunaApp {
                             }
                             ui.add_space(4.0);
                             let mut interval = self.settings.sync_interval_secs as f32;
+                            let slider_w = (ui.available_width() - 160.0).max(160.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Check mail every")
@@ -4615,7 +4982,8 @@ impl LunaApp {
                                         .size(13.0),
                                 );
                                 if ui
-                                    .add(
+                                    .add_sized(
+                                        [slider_w, 24.0],
                                         egui::Slider::new(&mut interval, 15.0..=600.0)
                                             .suffix(" s")
                                             .integer(),
@@ -4627,6 +4995,136 @@ impl LunaApp {
                                     self.send(Command::SetInterval(interval as u64));
                                 }
                             });
+                        });
+                        ui.add_space(14.0);
+
+                        // Storage
+                        settings_card(ui, p, "Storage", |ui| {
+                            let cache_bytes = crate::settings::cache_bytes();
+                            let local_bytes = crate::settings::local_bytes();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Cache").size(12.5).color(p.text_dim));
+                                ui.label(
+                                    RichText::new(crate::settings::human_bytes(cache_bytes))
+                                        .size(13.0)
+                                        .color(p.text),
+                                );
+                                ui.add_space(18.0);
+                                ui.label(RichText::new("Local storage").size(12.5).color(p.text_dim));
+                                ui.label(
+                                    RichText::new(crate::settings::human_bytes(local_bytes))
+                                        .size(13.0)
+                                        .color(p.text),
+                                );
+                            });
+                            ui.label(
+                                RichText::new("Cache holds cached mail. Local storage holds all app files.")
+                                    .size(11.5)
+                                    .color(p.text_faint),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Keep mail in cache")
+                                        .size(12.5)
+                                        .color(p.text_dim),
+                                );
+                                let current = CACHE_DAY_OPTIONS
+                                    .iter()
+                                    .find(|(days, _)| *days == self.settings.cache_days)
+                                    .map(|(_, label)| *label)
+                                    .unwrap_or("Last 30 days");
+                                egui::ComboBox::from_id_salt("cache_days")
+                                    .selected_text(current)
+                                    .show_ui(ui, |ui| {
+                                        for (days, label) in CACHE_DAY_OPTIONS {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.settings.cache_days,
+                                                    days,
+                                                    label,
+                                                )
+                                                .changed()
+                                            {
+                                                self.settings.save();
+                                                self.send(Command::SetCacheDays(days));
+                                                self.needs_refresh = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Clear cache").clicked() {
+                                    self.send(Command::ClearCache);
+                                    self.threads.clear();
+                                    self.labels.clear();
+                                    self.selected = None;
+                                    self.selected_id = None;
+                                    self.images = html_view::ImageStore::new();
+                                    self.avatars = crate::avatars::AvatarStore::new();
+                                    self.reader_heights.clear();
+                                    self.needs_refresh = true;
+                                    self.storage_confirm = None;
+                                }
+                                if ui.button("Sign out").clicked() {
+                                    self.storage_confirm = Some(StorageConfirm::SignOut);
+                                }
+                                if ui.button("Remove app data and config").clicked() {
+                                    self.storage_confirm = Some(StorageConfirm::RemoveAppData);
+                                }
+                            });
+                            if let Some(action) = self.storage_confirm {
+                                ui.add_space(8.0);
+                                let (question, confirm_label) = match action {
+                                    StorageConfirm::SignOut => (
+                                        "Sign out of all accounts? Google access will be revoked.",
+                                        "Sign out",
+                                    ),
+                                    StorageConfirm::RemoveAppData => (
+                                        "Remove all app data and config? This deletes cached mail, accounts and settings.",
+                                        "Remove",
+                                    ),
+                                };
+                                ui.label(RichText::new(question).size(12.5).color(p.text_dim));
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(confirm_label).color(p.danger),
+                                            )
+                                            .fill(p.surface_alt),
+                                        )
+                                        .clicked()
+                                    {
+                                        match action {
+                                            StorageConfirm::SignOut => {
+                                                for acc in &self.accounts {
+                                                    self.send(Command::RemoveAccount {
+                                                        account_id: acc.id.clone(),
+                                                    });
+                                                }
+                                                self.selected = None;
+                                                self.selected_id = None;
+                                                self.needs_refresh = true;
+                                                self.toast("Signing out of all accounts…".to_string(), false);
+                                            }
+                                            StorageConfirm::RemoveAppData => {
+                                                if self.settings.autostart {
+                                                    let _ = crate::autostart::set_enabled(false);
+                                                }
+                                                self.send(Command::RemoveAppData);
+                                                self.storage_confirm = None;
+                                                self.toast("Removing app data…".to_string(), false);
+                                            }
+                                        }
+                                        self.storage_confirm = None;
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        self.storage_confirm = None;
+                                    }
+                                });
+                            }
                         });
                         ui.add_space(14.0);
 
@@ -4661,7 +5159,7 @@ impl LunaApp {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("Remove")
+                                                    RichText::new("Sign out")
                                                         .size(12.5)
                                                         .color(p.danger),
                                                 )
@@ -4952,6 +5450,8 @@ fn recipient_row(
     ui: &mut Ui,
     p: &Palette,
     comp: &mut ComposeState,
+    avatars: &mut crate::avatars::AvatarStore,
+    remote_pictures: bool,
     field: RecipientField,
     pad_x: f32,
     compact: bool,
@@ -5028,13 +5528,17 @@ fn recipient_row(
 
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    ui.add_sized(
-                        [if compact { 28.0 } else { 38.0 }, 28.0],
-                        egui::Label::new(
-                            RichText::new(field.label())
-                                .size(13.5)
-                                .color(p.text_dim),
-                        ),
+                    let label_w = if compact { 28.0 } else { 38.0 };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(label_w, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(field.label())
+                                    .size(13.5)
+                                    .color(p.text_dim),
+                            );
+                        },
                     );
                     for (i, item) in chips.iter().enumerate() {
                         let display = if item.chars().count() > 30 {
@@ -5091,15 +5595,23 @@ fn recipient_row(
                     } else {
                         ""
                     };
-                    let resp = ui.add(
-                        TextEdit::singleline(comp.input_mut(field))
-                            .id(input_id)
-                            .hint_text(RichText::new(hint).color(p.text_faint))
-                            .frame(Frame::new())
-                            .desired_width(input_w)
-                            .font(FontId::proportional(14.0))
-                            .margin(Margin::symmetric(0, 4)),
-                    );
+                    let resp = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(input_w, 28.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    TextEdit::singleline(comp.input_mut(field))
+                                        .id(input_id)
+                                        .hint_text(RichText::new(hint).color(p.text_faint))
+                                        .frame(Frame::new())
+                                        .desired_width(input_w)
+                                        .font(FontId::proportional(14.0))
+                                        .margin(Margin::symmetric(0, 4)),
+                                )
+                            },
+                        )
+                        .inner;
                     if resp.has_focus() {
                         comp.suggest_field = Some(field);
                         if let Some((f, _)) = &comp.recipient_error {
@@ -5155,24 +5667,49 @@ fn recipient_row(
                                 ui.set_min_width(300.0);
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 for (i, (name, email)) in suggestions.iter().enumerate() {
+                                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                                        Vec2::new(284.0, 36.0),
+                                        Sense::click(),
+                                    );
+                                    if i == sel_idx || row_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            CornerRadius::same(6),
+                                            if i == sel_idx { p.hover } else { hover_with(p.hover, 0.6) },
+                                        );
+                                    }
+                                    // Avatar for each suggestion, like Gmail.
+                                    let color = theme::avatar_color(email, p.dark);
+                                    let initials = initials_for(name, email);
+                                    avatars.draw(
+                                        ui.painter(),
+                                        Pos2::new(row_rect.left() + 18.0, row_rect.center().y),
+                                        11.0,
+                                        email,
+                                        None,
+                                        &initials,
+                                        color,
+                                        remote_pictures,
+                                    );
                                     let label = if name.trim().is_empty() {
                                         email.clone()
                                     } else {
                                         format!("{name}  <{email}>")
                                     };
-                                    let btn = egui::Button::new(
-                                        RichText::new(label).size(13.0).color(p.text),
-                                    )
-                                    .fill(if i == sel_idx {
-                                        p.hover
+                                    let max_chars = ((row_rect.width() - 44.0) / 7.0) as usize;
+                                    let label = if label.chars().count() > max_chars {
+                                        format!("{}…", label.chars().take(max_chars.saturating_sub(1)).collect::<String>())
                                     } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .frame(false)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(284.0, 32.0));
-                                    if ui
-                                        .add(btn)
+                                        label
+                                    };
+                                    ui.painter().text(
+                                        Pos2::new(row_rect.left() + 36.0, row_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        label,
+                                        FontId::proportional(13.0),
+                                        p.text,
+                                    );
+                                    if row_resp
                                         .on_hover_cursor(CursorIcon::PointingHand)
                                         .clicked()
                                     {
@@ -6144,6 +6681,11 @@ fn settings_card(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui
 impl eframe::App for LunaApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Keep painting every frame while the user scrolls, so scrolling runs at
+        // the full frame rate instead of waiting for the next timer tick.
+        if ctx.input(|i| i.is_scrolling() || i.pointer.is_decidedly_dragging()) {
+            ctx.request_repaint();
+        }
         if self.start_hidden {
             self.start_hidden = false;
             self.hidden = true;
@@ -6156,6 +6698,14 @@ impl eframe::App for LunaApp {
             theme::apply(&ctx, &p);
             self.last_theme_key = Some(key);
         }
+        // Apply the scroll speed settings every frame, so slider changes take
+        // effect at once.
+        ctx.options_mut(|o| {
+            o.input_options.line_scroll_speed = self
+                .settings
+                .wheel_scroll_speed
+                .clamp(*WHEEL_SCROLL_RANGE.start(), *WHEEL_SCROLL_RANGE.end())
+        });
         // Paint the full-window backdrop before panels.
         let screen = ui.max_rect();
         theme::paint_backdrop(&ui.painter().clone(), screen, &p);
@@ -6374,5 +6924,60 @@ impl eframe::App for LunaApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.save();
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    fn scroll(max: f32) -> SmoothScroll {
+        SmoothScroll { max, ..Default::default() }
+    }
+
+    #[test]
+    fn wheel_moves_directly() {
+        let mut s = scroll(1000.0);
+        s.follow_direct(200.0);
+        assert_eq!(s.current, 200.0);
+        assert_eq!(s.applied_offset(), Some(200.0));
+    }
+
+    #[test]
+    fn movement_stays_bounded_at_edges() {
+        let mut s = scroll(500.0);
+        s.follow_direct(-400.0);
+        assert_eq!(s.current, 0.0);
+        s.follow_direct(5000.0);
+        assert_eq!(s.current, 500.0);
+    }
+
+    #[test]
+    fn trackpad_and_momentum_move_directly() {
+        let mut s = scroll(1000.0);
+        s.follow_direct(50.0);
+        assert_eq!(s.current, 50.0);
+        assert_eq!(s.applied_offset(), Some(50.0));
+        // Momentum never leaves the content bounds.
+        s.follow_direct(5000.0);
+        assert_eq!(s.current, 1000.0);
+        s.follow_direct(-9000.0);
+        assert_eq!(s.current, 0.0);
+    }
+
+    #[test]
+    fn finish_follows_scrollbar_and_focus_changes() {
+        let mut s = scroll(1000.0);
+        s.follow_direct(200.0);
+        // The scroll area reports a very different offset: another handler moved it.
+        s.finish(600.0, 1500.0, 500.0);
+        assert_eq!(s.current, 600.0);
+        assert_eq!(s.max, 1000.0);
+        assert_eq!(s.viewport, 500.0);
+        // A small mismatch while input drives the area keeps our offset.
+        s.follow_direct(100.0);
+        let cur = s.current;
+        s.finish(cur + 0.4, 1500.0, 500.0);
+        assert_eq!(s.current, cur);
     }
 }

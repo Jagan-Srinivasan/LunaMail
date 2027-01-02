@@ -6,7 +6,7 @@ use eframe::egui::{epaint::PathShape, Color32, Painter, Pos2, Shape, Stroke, Vec
 pub enum Icon {
     Menu, Inbox, Star, StarFilled, Send, Draft, Mail, MailOpen, Spam, Trash, Compose,
     Archive, Refresh, Settings, Sun, Moon, Back, Reply, Forward, Close, Attach,
-    Filter, MoreVert, Label, Smile,
+    Filter, MoreVert, Label, Smile, Pane,
 }
 
 pub fn draw(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
@@ -165,6 +165,10 @@ pub fn draw(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
         Icon::Label => {
             closed(&[(2.5, 9.0), (9.0, 2.5), (17.5, 2.5), (17.5, 11.0), (11.0, 17.5)]);
             painter.circle_filled(at(13.5, 6.5), 1.4 * k, color);
+        }
+        Icon::Pane => {
+            closed(&[(2.5, 4.0), (17.5, 4.0), (17.5, 16.0), (2.5, 16.0)]);
+            line(&[(12.0, 4.0), (12.0, 16.0)]);
         }
         Icon::Smile => {
             painter.circle_stroke(at(10.0, 10.0), 7.5 * k, stroke);

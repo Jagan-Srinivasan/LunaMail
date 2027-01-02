@@ -149,6 +149,24 @@ impl Db {
         Ok(())
     }
 
+    /// Delete all cached mail, labels and sync state but keep the accounts.
+    pub fn clear_cache(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "DELETE FROM messages; DELETE FROM thread_labels; DELETE FROM threads;\n             DELETE FROM labels; DELETE FROM sync_state;",
+        )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+        Ok(())
+    }
+
+    /// Delete all local data, including accounts. Used by "Remove app data".
+    pub fn clear_all(&self) -> Result<(), DbError> {
+        self.clear_cache()?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM accounts", [])?;
+        Ok(())
+    }
+
     // ---- labels ----
 
     pub fn replace_labels(&self, account_id: &str, labels: &[Label]) -> Result<(), DbError> {
@@ -602,10 +620,17 @@ impl Db {
         )? as u32)
     }
 
-    pub fn prune_old(&self, account_id: &str, keep_threads_per_label: u32) -> Result<(), DbError> {
-        // Not used for correctness; kept as a maintenance hook.
-        let _ = (account_id, keep_threads_per_label);
-        Ok(())
+    /// Delete cached messages and threads older than `cutoff_ms`.
+    /// Returns the number of deleted threads.
+    pub fn prune_before(&self, cutoff_ms: i64) -> Result<usize, DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM messages WHERE date < ?1", params![cutoff_ms])?;
+        let threads = conn.execute("DELETE FROM threads WHERE date < ?1", params![cutoff_ms])?;
+        conn.execute(
+            "DELETE FROM thread_labels WHERE NOT EXISTS (SELECT 1 FROM threads t\n               WHERE t.account_id = thread_labels.account_id AND t.id = thread_labels.thread_id)",
+            [],
+        )?;
+        Ok(threads)
     }
 }
 

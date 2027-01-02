@@ -24,10 +24,14 @@ pub enum Command {
     SignIn { hint: Option<String> },
     CancelSignIn,
     RemoveAccount { account_id: String },
+    SignOutAll,
+    ClearCache,
+    RemoveAppData,
     Sync { notify: bool },
     Search { query: String },
     SetPaused(bool),
     SetInterval(u64),
+    SetCacheDays(u32),
     LoadThread { account_id: String, thread_id: String },
     MarkRead { account_id: String, thread_id: String, unread: bool },
     ToggleStar { account_id: String, thread_id: String, starred: bool },
@@ -51,6 +55,7 @@ pub enum Event {
     SignInStatus(String),
     SignedIn(Account),
     SignInFailed(String),
+    AppDataRemoved,
     SyncStarted { account_id: String },
     SyncProgress(String),
     SyncFinished(SyncReport),
@@ -86,6 +91,7 @@ fn account_by_id(state: &SharedState, account_id: &str) -> Option<Account> {
 async fn run_sync_task(
     state: SharedState,
     accounts: Vec<Account>,
+    cache_days: u32,
     notify: bool,
     paused: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -99,7 +105,7 @@ async fn run_sync_task(
             account_id: account.id.clone(),
         });
         let progress_tx = tx.clone();
-        let result = sync::sync_account(&state, &account, move |msg| {
+        let result = sync::sync_account(&state, &account, cache_days, move |msg| {
             let _ = progress_tx.send(Event::SyncProgress(msg.to_string()));
         })
         .await;
@@ -127,7 +133,7 @@ async fn run_sync_task(
     let _ = tx.send(Event::Refresh);
 }
 
-pub fn spawn(state: SharedState, interval_secs: u64) -> Worker {
+pub fn spawn(state: SharedState, interval_secs: u64, cache_days: u32) -> Worker {
     let (cmd_tx, mut cmd_rx) = unbounded_channel::<Command>();
     let (evt_tx, evt_rx) = unbounded_channel::<Event>();
     let paused = Arc::new(AtomicBool::new(false));
@@ -136,6 +142,7 @@ pub fn spawn(state: SharedState, interval_secs: u64) -> Worker {
     tokio::spawn(async move {
         let sync_running = Arc::new(AtomicBool::new(false));
         let mut interval = interval_secs.max(15);
+        let mut cache_days = cache_days;
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_sync_ms: i64 = 0;
@@ -152,7 +159,7 @@ pub fn spawn(state: SharedState, interval_secs: u64) -> Worker {
             running.store(true, Ordering::Relaxed);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(600)).await;
-                run_sync_task(st, accounts, false, pf, running, tx).await;
+                run_sync_task(st, accounts, cache_days, false, pf, running, tx).await;
             });
             last_sync_ms = chrono::Utc::now().timestamp_millis();
         }
@@ -172,7 +179,7 @@ pub fn spawn(state: SharedState, interval_secs: u64) -> Worker {
                                 let pf = paused_flag.clone();
                                 let running = sync_running.clone();
                                 tokio::spawn(async move {
-                                    run_sync_task(st, accounts, true, pf, running, tx).await;
+                                    run_sync_task(st, accounts, cache_days, true, pf, running, tx).await;
                                 });
                             }
                         }
@@ -200,7 +207,7 @@ pub fn spawn(state: SharedState, interval_secs: u64) -> Worker {
                                         let tx2 = tx.clone();
                                         tokio::spawn(async move {
                                             let _ = tx2.send(Event::SyncStarted { account_id: signed.account.id.clone() });
-                                            match sync::sync_account(&st2, &signed.account, |m| {
+                                            match sync::sync_account(&st2, &signed.account, cache_days, |m| {
                                                 let _ = tx2.send(Event::SyncProgress(m.to_string()));
                                             }).await {
                                                 Ok(report) => { let _ = tx2.send(Event::SyncFinished(report)); }
@@ -226,6 +233,35 @@ pub fn spawn(state: SharedState, interval_secs: u64) -> Worker {
                                 let _ = evt_tx.send(Event::Refresh);
                             }
                         }
+                        Command::SignOutAll => {
+                            let accounts = state.db.accounts().unwrap_or_default();
+                            for account in &accounts {
+                                sync::remove_account(&state, account).await;
+                            }
+                            let _ = evt_tx.send(Event::Toast { message: "Signed out of all accounts".into(), error: false });
+                            let _ = evt_tx.send(Event::Refresh);
+                        }
+                        Command::ClearCache => {
+                            match state.db.clear_cache() {
+                                Ok(()) => {
+                                    let _ = evt_tx.send(Event::Toast { message: "Cache cleared".into(), error: false });
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(Event::Toast { message: format!("Could not clear the cache: {e}"), error: true });
+                                }
+                            }
+                            let _ = evt_tx.send(Event::Refresh);
+                        }
+                        Command::RemoveAppData => {
+                            let accounts = state.db.accounts().unwrap_or_default();
+                            for account in &accounts {
+                                sync::remove_account(&state, account).await;
+                            }
+                            let _ = state.db.clear_all();
+                            crate::settings::remove_local_files();
+                            let _ = evt_tx.send(Event::AppDataRemoved);
+                            let _ = evt_tx.send(Event::Refresh);
+                        }
                         Command::Sync { notify } => {
                             if !sync_running.load(Ordering::Relaxed) {
                                 let accounts = state.db.accounts().unwrap_or_default();
@@ -237,7 +273,7 @@ pub fn spawn(state: SharedState, interval_secs: u64) -> Worker {
                                     let pf = paused_flag.clone();
                                     let running = sync_running.clone();
                                     tokio::spawn(async move {
-                                        run_sync_task(st, accounts, notify, pf, running, tx).await;
+                                        run_sync_task(st, accounts, cache_days, notify, pf, running, tx).await;
                                     });
                                 }
                             }
@@ -266,6 +302,33 @@ pub fn spawn(state: SharedState, interval_secs: u64) -> Worker {
                             paused_flag.store(p, Ordering::Relaxed);
                         }
                         Command::SetInterval(s) => { interval = s.max(15); }
+                        Command::SetCacheDays(days) => {
+                            cache_days = days;
+                            let cutoff = chrono::Utc::now().timestamp_millis()
+                                - (days as i64) * 24 * 60 * 60 * 1000;
+                            let _ = state.db.prune_before(cutoff);
+                            // Force the next sync to fetch mail for the new period.
+                            for account in state.db.accounts().unwrap_or_default() {
+                                let history = state
+                                    .db
+                                    .sync_state(&account.id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|s| s.0);
+                                let _ = state.db.set_sync_state(
+                                    &account.id,
+                                    history.as_deref(),
+                                    chrono::Utc::now().timestamp_millis(),
+                                    false,
+                                );
+                            }
+                            last_sync_ms = 0;
+                            let _ = evt_tx.send(Event::Toast {
+                                message: format!("Cache now keeps mail from the last {days} days"),
+                                error: false,
+                            });
+                            let _ = evt_tx.send(Event::Refresh);
+                        }
                         Command::LoadThread { account_id, thread_id } => {
                             if let Some(account) = account_by_id(&state, &account_id) {
                                 match sync::refresh_thread(&state, &account, &thread_id).await {

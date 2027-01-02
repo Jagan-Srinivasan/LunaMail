@@ -110,32 +110,44 @@ pub async fn remove_account(state: &SharedState, account: &Account) {
     let _ = state.db.remove_account(&account.id);
 }
 
-fn label_fetch_plan(labels: &[Label]) -> Vec<(Option<String>, u32)> {
+/// Gmail search query that limits results to the cache period.
+fn cache_query(cache_days: u32) -> String {
+    format!("newer_than:{cache_days}d")
+}
+
+/// Scale thread fetch counts with the cache period, so a longer period
+/// fetches more old mail and a shorter period fetches less.
+fn scaled_max(base: u32, cache_days: u32) -> u32 {
+    let steps = (cache_days / 7).max(1);
+    (base * steps).min(240)
+}
+
+fn label_fetch_plan(labels: &[Label], cache_days: u32) -> Vec<(Option<String>, u32)> {
     let mut plan: Vec<(Option<String>, u32)> = Vec::new();
     let has = |id: &str| labels.iter().any(|l| l.id == id);
     if has("INBOX") {
-        plan.push((Some("INBOX".into()), 60));
+        plan.push((Some("INBOX".into()), scaled_max(60, cache_days)));
     }
     if has("STARRED") {
-        plan.push((Some("STARRED".into()), 30));
+        plan.push((Some("STARRED".into()), scaled_max(30, cache_days)));
     }
     if has("SENT") {
-        plan.push((Some("SENT".into()), 30));
+        plan.push((Some("SENT".into()), scaled_max(30, cache_days)));
     }
     if has("DRAFT") {
-        plan.push((Some("DRAFT".into()), 30));
+        plan.push((Some("DRAFT".into()), scaled_max(30, cache_days)));
     }
     if has("SPAM") {
-        plan.push((Some("SPAM".into()), 15));
+        plan.push((Some("SPAM".into()), scaled_max(15, cache_days)));
     }
     if has("TRASH") {
-        plan.push((Some("TRASH".into()), 15));
+        plan.push((Some("TRASH".into()), scaled_max(15, cache_days)));
     }
     for l in labels.iter().filter(|l| l.kind == LabelKind::User) {
-        plan.push((Some(l.id.clone()), 15));
+        plan.push((Some(l.id.clone()), scaled_max(15, cache_days)));
     }
     // All Mail catches archived threads that are in no other fetched label.
-    plan.push((None, 40));
+    plan.push((None, scaled_max(40, cache_days)));
     plan
 }
 
@@ -175,8 +187,10 @@ async fn handle_auth_error(state: &SharedState, account_id: &str, err: &GmailErr
 pub async fn sync_account(
     state: &SharedState,
     account: &Account,
+    cache_days: u32,
     progress: impl Fn(&str),
 ) -> Result<SyncReport, String> {
+    let query = cache_query(cache_days);
     let client = state.client(&account.id);
     let old_unread: HashSet<String> = state
         .db
@@ -202,12 +216,12 @@ pub async fn sync_account(
 
     if !seeded {
         // First sync: fetch the most recent threads for every folder.
-        let plan = label_fetch_plan(&labels);
+        let plan = label_fetch_plan(&labels, cache_days);
         let mut seen: HashSet<String> = HashSet::new();
         let total_labels = plan.len();
         for (idx, (label_id, max)) in plan.iter().enumerate() {
             progress(&format!("Syncing folders ({}/{})…", idx + 1, total_labels));
-            let list = match client.list_threads(label_id.as_deref(), None, *max, None).await {
+            let list = match client.list_threads(label_id.as_deref(), Some(&query), *max, None).await {
                 Ok(l) => l,
                 Err(e) => {
                     // A missing label should not abort the whole sync.
@@ -272,11 +286,11 @@ pub async fn sync_account(
         }
         if !incremental_ok {
             progress("Refreshing recent messages…");
-            let mut plan = label_fetch_plan(&labels);
+            let mut plan = label_fetch_plan(&labels, cache_days);
             plan.truncate(6);
             for (label_id, max) in plan {
                 let max = max.min(30);
-                if let Ok(list) = client.list_threads(label_id.as_deref(), None, max, None).await {
+                if let Ok(list) = client.list_threads(label_id.as_deref(), Some(&query), max, None).await {
                     for tref in list.threads {
                         if old_unread.contains(&tref.id) && touched.contains(&tref.id) {
                             continue;
@@ -301,6 +315,9 @@ pub async fn sync_account(
     };
 
     let now = chrono::Utc::now().timestamp_millis();
+    // Drop cached mail that is older than the chosen cache period.
+    let cutoff = now - (cache_days as i64) * 24 * 60 * 60 * 1000;
+    let _ = state.db.prune_before(cutoff);
     let _ = state
         .db
         .set_sync_state(&account.id, profile.history_id.as_deref(), now, true);
@@ -419,7 +436,13 @@ pub async fn trash_thread(
         .trash_thread(thread_id)
         .await
         .map_err(|e| e.to_string())?;
-    after_thread_change(state, account, thread_id).await
+    let mut detail = after_thread_change(state, account, thread_id).await?;
+    // A trashed thread should leave every other folder view, including
+    // Starred, Sent and Drafts.
+    let labels = vec!["TRASH".to_string()];
+    let _ = state.db.set_thread_labels(&account.id, thread_id, &labels);
+    detail.summary.label_ids = labels;
+    Ok(detail)
 }
 
 pub async fn untrash_thread(
@@ -472,7 +495,14 @@ pub async fn mark_spam(
             .await
             .map_err(|e| e.to_string())?;
     }
-    after_thread_change(state, account, thread_id).await
+    let mut detail = after_thread_change(state, account, thread_id).await?;
+    if spam {
+        // Spam should leave every folder view except Spam.
+        let labels = vec!["SPAM".to_string()];
+        let _ = state.db.set_thread_labels(&account.id, thread_id, &labels);
+        detail.summary.label_ids = labels;
+    }
+    Ok(detail)
 }
 
 pub async fn change_thread_label(
@@ -702,7 +732,7 @@ mod tests {
             total: 0,
             position: 0,
         }];
-        let plan = label_fetch_plan(&labels);
+        let plan = label_fetch_plan(&labels, 30);
         assert_eq!(plan[0].0.as_deref(), Some("INBOX"));
         assert_eq!(plan.last().unwrap().0, None);
     }

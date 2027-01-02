@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Common
@@ -11,6 +12,8 @@ Item {
     property string openId: ""
     property bool syncing: false
     property string syncError: ""
+    // True when the parent already draws a popout with its own header.
+    property bool embedded: false
 
     function reload() { if (!load.running) load.running = true }
     function act(args) {
@@ -21,6 +24,16 @@ Item {
             syncError = ""
         }
         soon.restart()
+    }
+    function timeLabel(ms) {
+        if (!ms) return ""
+        const d = new Date(ms)
+        const now = new Date()
+        const sameDay = d.toDateString() === now.toDateString()
+        if (sameDay) {
+            return d.toLocaleTimeString(Qt.locale(), "hh:mm")
+        }
+        return d.toLocaleDateString(Qt.locale(), "dd MMM")
     }
     Process {
         id: load
@@ -51,69 +64,104 @@ Item {
     Rectangle {
         anchors.fill: parent
         radius: 16
-        color: Theme.surfaceContainer
-        border.width: 1
+        color: root.embedded ? "transparent" : Theme.surfaceContainer
+        border.width: root.embedded ? 0 : 1
         border.color: Theme.surfaceVariantText
     }
-    Column {
+
+    ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 14
+        anchors.margins: root.embedded ? 0 : 14
         spacing: 10
-        Row {
-            width: parent.width
-            spacing: 10
-            StyledText { text: "LunaMail"; color: Theme.surfaceText; font.pixelSize: 20; font.bold: true }
-            Rectangle { radius: 10; color: Theme.surfaceVariant; height: 22; width: unreadLabel.implicitWidth + 14; anchors.verticalCenter: parent.verticalCenter
+
+        // Title row: only for the desktop widget. The DMS bar has its own header.
+        RowLayout {
+            visible: !root.embedded
+            Layout.fillWidth: true
+            spacing: 8
+            StyledText { text: "LunaMail"; color: Theme.surfaceText; font.pixelSize: 19; font.bold: true }
+            Rectangle {
+                visible: root.unread > 0
+                radius: 10
+                color: Theme.surfaceVariant
+                implicitHeight: 22
+                implicitWidth: unreadLabel.implicitWidth + 14
                 StyledText { id: unreadLabel; anchors.centerIn: parent; text: root.unread + " unread"; color: Theme.surfaceText; font.pixelSize: 11 }
             }
-            Item { width: 1; height: 1 }
-            Action { text: "Clear unread"; args: ["clear-unread"]; muted: root.unread === 0; visible: root.unread > 0 }
+            Item { Layout.fillWidth: true }
         }
-        Row {
-            spacing: 16
-            height: 24
-            Row {
-                spacing: 5
-                Text { id: refreshIcon; text: "↻"; color: root.syncing ? Theme.primary : Theme.surfaceVariantText; font.pixelSize: 18; anchors.verticalCenter: parent.verticalCenter
+
+        // Toolbar: check mail, compose, clear unread. All controls aligned on one line.
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 14
+            RowLayout {
+                spacing: 4
+                Text {
+                    id: refreshIcon
+                    text: "↻"
+                    color: root.syncing ? Theme.primary : Theme.surfaceVariantText
+                    font.pixelSize: 16
                     RotationAnimation on rotation { running: root.syncing; from: 0; to: 360; duration: 850; loops: Animation.Infinite }
                 }
                 Action { text: root.syncing ? "Checking mail…" : "Check mail"; args: ["sync"]; muted: root.syncing }
             }
             Action { text: "Compose"; args: ["compose"] }
-            Item { width: 1; height: 1 }
+            Action { text: "Clear unread"; args: ["clear-unread"]; muted: root.unread === 0; visible: root.unread > 0 }
+            Item { Layout.fillWidth: true }
+            Rectangle {
+                visible: root.embedded && root.unread > 0
+                radius: 10
+                color: Theme.surfaceVariant
+                implicitHeight: 20
+                implicitWidth: badgeLabel.implicitWidth + 12
+                StyledText { id: badgeLabel; anchors.centerIn: parent; text: root.unread + " unread"; color: Theme.surfaceText; font.pixelSize: 10 }
+            }
         }
-        StyledText { visible: root.syncError.length > 0; width: parent.width; text: root.syncError; color: "#d65b5b"; font.pixelSize: 11; elide: Text.ElideRight }
-        Rectangle { width: parent.width; height: 1; color: Theme.surfaceVariantText }
+
+        StyledText {
+            visible: root.syncError.length > 0
+            Layout.fillWidth: true
+            text: root.syncError
+            color: "#d65b5b"
+            font.pixelSize: 11
+            elide: Text.ElideRight
+        }
+
+        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.surfaceVariantText; opacity: 0.6 }
+
         ListView {
             id: list
-            width: parent.width
-            height: Math.max(0, parent.height - 90)
+            Layout.fillWidth: true
+            Layout.fillHeight: true
             clip: true
-            spacing: 5
+            spacing: 4
             model: root.items
             delegate: Rectangle {
                 id: mail
                 required property var modelData
                 readonly property bool expanded: root.openId === modelData.id
                 width: ListView.view.width
-                height: mailContent.implicitHeight + 16
+                implicitHeight: mailContent.implicitHeight + 20
                 radius: 10
                 color: expanded ? Theme.surfaceVariant : (modelData.unread ? Theme.surface : "transparent")
                 border.width: modelData.unread ? 1 : 0
                 border.color: Theme.surfaceVariantText
-                Column {
+
+                ColumnLayout {
                     id: mailContent
-                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                     spacing: 4
-                    Row {
-                        width: parent.width
-                        spacing: 8
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
                         Rectangle {
                             id: senderAvatar
+                            Layout.alignment: Qt.AlignTop
                             width: 34; height: 34; radius: 17
                             color: Theme.primary
                             clip: true
-                            anchors.verticalCenter: parent.verticalCenter
                             StyledText {
                                 anchors.centerIn: parent
                                 text: mail.modelData.initials || "?"
@@ -132,29 +180,71 @@ Item {
                                 sourceSize.height: 96
                             }
                         }
-                        Column {
-                            width: parent.width - senderAvatar.width - 8
-                            anchors.verticalCenter: parent.verticalCenter
-                            spacing: 2
-                            Row {
-                                width: parent.width
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 1
+                            RowLayout {
+                                Layout.fillWidth: true
                                 spacing: 5
-                                Rectangle { width: 7; height: 7; radius: 4; color: mail.modelData.unread ? Theme.primary : "transparent"; anchors.verticalCenter: parent.verticalCenter }
-                                StyledText { width: parent.width - 12; text: mail.modelData.from || "Unknown sender"; color: Theme.surfaceText; font.pixelSize: 12; font.bold: mail.modelData.unread; elide: Text.ElideRight }
+                                Rectangle {
+                                    width: 7; height: 7; radius: 4
+                                    color: mail.modelData.unread ? Theme.primary : "transparent"
+                                    Layout.alignment: Qt.AlignVCenter
+                                }
+                                StyledText {
+                                    Layout.fillWidth: true
+                                    text: mail.modelData.from || "Unknown sender"
+                                    color: Theme.surfaceText
+                                    font.pixelSize: 13
+                                    font.bold: mail.modelData.unread
+                                    elide: Text.ElideRight
+                                }
+                                StyledText {
+                                    text: root.timeLabel(mail.modelData.date)
+                                    color: Theme.surfaceVariantText
+                                    font.pixelSize: 10
+                                }
                             }
-                            StyledText { width: parent.width; text: mail.modelData.from_email || ""; color: Theme.surfaceVariantText; font.pixelSize: 10; elide: Text.ElideRight }
+                            StyledText {
+                                Layout.fillWidth: true
+                                text: mail.modelData.from_email || ""
+                                color: Theme.surfaceVariantText
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                            }
                         }
                         TapHandler { onTapped: root.openId = mail.expanded ? "" : mail.modelData.id }
                     }
-                    Row {
-                        width: parent.width
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 44
                         spacing: 5
-                        StyledText { width: parent.width - 20; text: mail.modelData.subject || "(No subject)"; color: Theme.surfaceText; font.pixelSize: 13; font.bold: mail.modelData.unread; elide: Text.ElideRight }
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: mail.modelData.subject || "(No subject)"
+                            color: Theme.surfaceText
+                            font.pixelSize: 13
+                            font.bold: mail.modelData.unread
+                            elide: Text.ElideRight
+                        }
                         StyledText { visible: !!mail.modelData.starred; text: "★"; color: "#e5ad32"; font.pixelSize: 13 }
                     }
-                    StyledText { width: parent.width; text: mail.modelData.body || ""; color: Theme.surfaceVariantText; font.pixelSize: 11; maximumLineCount: mail.expanded ? 8 : 1; elide: Text.ElideRight; wrapMode: Text.Wrap }
+
+                    StyledText {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 44
+                        text: mail.modelData.body || ""
+                        color: Theme.surfaceVariantText
+                        font.pixelSize: 11
+                        maximumLineCount: mail.expanded ? 8 : 1
+                        elide: Text.ElideRight
+                        wrapMode: Text.Wrap
+                    }
+
                     Row {
                         visible: mail.expanded
+                        Layout.leftMargin: 44
                         spacing: 12
                         Action { text: "Open"; args: ["open", mail.modelData.account, mail.modelData.id] }
                         Action { text: mail.modelData.unread ? "Mark read" : "Mark unread"; args: [mail.modelData.unread ? "read" : "unread", mail.modelData.account, mail.modelData.id] }
@@ -164,7 +254,13 @@ Item {
                     }
                 }
             }
-            StyledText { anchors.centerIn: parent; visible: root.items.length === 0; text: "Your inbox is up to date"; color: Theme.surfaceVariantText; font.pixelSize: 12 }
+            StyledText {
+                anchors.centerIn: parent
+                visible: root.items.length === 0
+                text: "Your inbox is up to date"
+                color: Theme.surfaceVariantText
+                font.pixelSize: 12
+            }
         }
     }
 }

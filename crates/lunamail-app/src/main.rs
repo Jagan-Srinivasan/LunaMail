@@ -131,7 +131,7 @@ fn main() -> eframe::Result<()> {
         tray::spawn(tray_tx.clone())
     };
 
-    let worker = worker::spawn(state.clone(), settings.sync_interval_secs);
+    let worker = worker::spawn(state.clone(), settings.sync_interval_secs, settings.cache_days);
     let tray_tx_for_app = tray_tx.clone();
 
     let icon = Arc::new(load_icon());

@@ -20,7 +20,7 @@ PluginComponent {
         PopoutComponent {
             headerText: "LunaMail"
             showCloseButton: true
-            MailList { width: parent.width; height: 400 }
+            MailList { width: parent.width; height: 400; embedded: true }
         }
     }
 }

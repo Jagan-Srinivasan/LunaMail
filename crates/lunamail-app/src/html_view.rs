@@ -161,6 +161,14 @@ impl ImageStore {
         self.cid.insert(cid, Arc::new(bytes.to_vec()));
     }
 
+    /// Height in points of the latest rendered layout for a message, if any.
+    pub fn rendered_height(&self, id: &str) -> Option<f32> {
+        self.views
+            .get(id)
+            .and_then(|v| v.shown.as_ref())
+            .map(|s| s.size.y)
+    }
+
     /// Collects downloaded images and finished renders. Call once per frame.
     pub fn poll(&mut self, ctx: &Context) {
         while let Ok((url, result)) = self.remote_rx.try_recv() {
@@ -406,14 +414,35 @@ fn render_plain_message(ui: &mut Ui, p: &Palette, body: &str) {
         return;
     }
     ui.spacing_mut().item_spacing.y = 4.0;
+    // Batched plain lines become one label. This keeps long messages cheap to
+    // lay out on every scroll frame.
+    let flush = |ui: &mut Ui, plain: &mut String| {
+        if plain.is_empty() {
+            return;
+        }
+        let text = std::mem::take(plain);
+        ui.add(egui::Label::new(RichText::new(text).size(14.5).color(p.text)).wrap());
+    };
+    let mut plain = String::new();
     for line in body.lines() {
+        let line = line.trim_end();
         if line.trim().is_empty() {
+            flush(ui, &mut plain);
             ui.add_space(8.0);
             continue;
         }
+        let parts = segments(line);
+        if parts.iter().all(|(_, href)| href.is_none()) {
+            if !plain.is_empty() {
+                plain.push('\n');
+            }
+            plain.push_str(line);
+            continue;
+        }
+        flush(ui, &mut plain);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (text, href) in segments(line.trim_end()) {
+            for (text, href) in parts {
                 match href {
                     Some(href) => {
                         ui.hyperlink_to(RichText::new(text).size(14.5), href);
@@ -425,6 +454,7 @@ fn render_plain_message(ui: &mut Ui, p: &Palette, body: &str) {
             }
         });
     }
+    flush(ui, &mut plain);
 }
 
 // ----------------------------------------------------------------------
@@ -454,6 +484,7 @@ pub fn render_message(ui: &mut Ui, p: &Palette, msg: &MessageFull, images: &mut 
     let (rect, response) = ui.allocate_exact_size(shown.size * zoom, Sense::click());
     // Mail is designed for a white page, in dark and light theme alike.
     ui.painter().rect_filled(rect, 4.0, Color32::WHITE);
+    let clip = ui.clip_rect();
     let mut top = rect.top();
     for (texture, height) in &shown.strips {
         let strip = Rect::from_min_size(
@@ -461,7 +492,10 @@ pub fn render_message(ui: &mut Ui, p: &Palette, msg: &MessageFull, images: &mut 
             Vec2::new(rect.width(), height * zoom),
         );
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter().image(texture.id(), strip, uv, Color32::WHITE);
+        // Skip parts of the message that are scrolled out of view.
+        if strip.intersects(clip) {
+            ui.painter().image(texture.id(), strip, uv, Color32::WHITE);
+        }
         top = strip.bottom();
     }
 
