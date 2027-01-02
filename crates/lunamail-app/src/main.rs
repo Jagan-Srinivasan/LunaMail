@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod attachment_cards;
 mod autostart;
 mod avatars;
 mod compose;
@@ -10,6 +11,7 @@ mod icons;
 mod notify;
 mod settings;
 mod theme;
+mod thumbnail;
 mod tray;
 #[cfg(target_os = "linux")]
 mod wl_dnd;
@@ -80,6 +82,12 @@ fn main() -> eframe::Result<()> {
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
+    }
+
+    // Attachment previews are parsed in this throwaway process (see `thumbnail`).
+    if let Some(i) = args.iter().position(|a| a == "--thumbnail") {
+        let arg = |n: usize| args.get(i + n).map(String::as_str).unwrap_or_default();
+        std::process::exit(if thumbnail::child(arg(1), arg(2)) { 0 } else { 1 });
     }
 
     let data_dir = settings::data_dir();

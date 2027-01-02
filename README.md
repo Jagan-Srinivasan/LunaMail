@@ -18,7 +18,8 @@ LunaMail is a GPL-3.0 derivative of [Mailspring](https://github.com/Foundry376/M
 - **Actions**: archive, move to trash, delete permanently, report spam/not spam, star, mark read/unread, add or remove labels.
 - **Search**: instant local filtering and full Gmail search (press Enter).
 - **Compose**: To/Cc/Bcc, subject, body, file attachments, autosaved drafts, and Reply / Forward with correct threading headers.
-- **Attachments**: download, open with the default app, or save to a chosen folder.
+- **Attachments**: Gmail-style previews for PDF (first page), spreadsheets (XLSX/XLS/ODS/CSV), documents (DOCX/ODT/TXT) and images; open with the default app or save to a chosen folder.
+- **Mail zoom**: − / + buttons above an open conversation resize the message content only (50–300%); also `Ctrl+Shift++` and `Ctrl+Shift+-`.
 
 ### Interface
 - Gmail-inspired three-pane layout (sidebar, conversation list, reading pane), with a compact single-pane mode on narrow windows.
@@ -31,6 +32,7 @@ LunaMail is a GPL-3.0 derivative of [Mailspring](https://github.com/Foundry376/M
 - Closing the window minimizes to the tray; background sync continues while hidden.
 - Unread count in the tray title/tooltip and notifications for new mail.
 - Clicking a notification opens the related conversation.
+- Linux desktop widgets (DMS, GNOME, Plasma) with an account selector; Settings chooses whether their unread count covers all accounts or one.
 - Optional start with the operating system (XDG autostart on Linux, `HKCU\...\Run` on Windows).
 - Desktop notifications use the freedesktop notification service on Linux and WinRT toasts on Windows.
 
@@ -135,7 +137,7 @@ Optional: `gnome-keyring`/`kwallet`, `xdg-desktop-portal`, `gnome-shell-extensio
 
 ### Build from source (any platform)
 
-Prerequisites: Rust 1.85+ (stable), a C and C++ compiler (bundled SQLite, ring, litehtml), `pkg-config`, and a graphical session. On Debian/Ubuntu: `sudo apt install build-essential pkg-config desktop-file-utils`. On Windows, the MSVC build tools are enough; LLVM/libclang is not needed. No GTK, Qt/QML, WebView or libdbus development packages are required.
+Prerequisites: Rust 1.92+ (stable), a C and C++ compiler (bundled SQLite, ring, litehtml), `pkg-config`, and a graphical session. On Debian/Ubuntu: `sudo apt install build-essential pkg-config desktop-file-utils`. On Windows, the MSVC build tools are enough; LLVM/libclang is not needed. No GTK, Qt/QML, WebView or libdbus development packages are required.
 
 ```bash
 git clone https://github.com/Jagan-Srinivasan/LunaMail.git
@@ -218,7 +220,7 @@ The Arch `PKGBUILD` is in `packaging/arch/PKGBUILD`, the Fedora spec in `packagi
 ## Known limitations
 
 - HTML mail is rendered with a built-in simplified renderer, not a full browser engine: tables, CSS colors, custom fonts and web fonts are not shown, and HTML colors are replaced by the app theme. Remote images are fetched when a message is opened. Scripts are never run.
-- Attachments can be opened or saved; inline preview is not included.
+- Attachment previews are made for files up to 10 MB; opening a message downloads them from Gmail. They are kept in memory only. Password-protected PDFs show no preview.
 - Sending uses plain-text bodies. Drafts are created/updated through Gmail's drafts API.
 - Only Gmail / Google Workspace accounts that allow Gmail API access are supported (Google accounts with Gmail).
 - CI builds Linux x86_64/amd64 and Windows x64 only. ARM64 is supported by source and listed in the Arch `PKGBUILD` but is not built by CI.

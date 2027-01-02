@@ -27,6 +27,7 @@ struct Job {
     html: Arc<String>,
     width: u32,
     scale: f32,
+    zoom: f32,
     images: Vec<(String, Bytes)>,
     max_texture_side: usize,
     ctx: Context,
@@ -34,6 +35,8 @@ struct Job {
 
 struct Done {
     id: String,
+    width: u32,
+    zoom: f32,
     result: Result<Rendered, String>,
     max_texture_side: usize,
 }
@@ -43,7 +46,7 @@ type Remote = Option<Result<Bytes, ()>>;
 
 struct View {
     html: Arc<String>,
-    /// (column width, scale bits) of the latest submitted job.
+    /// (layout width, scale bits) of the latest submitted job.
     size: (u32, u32),
     in_flight: bool,
     /// An image arrived since the latest job was submitted.
@@ -59,6 +62,9 @@ struct Shown {
     strips: Vec<(egui::TextureHandle, f32)>,
     size: Vec2,
     links: Vec<email_render::Link>,
+    /// Width the document was laid out for, and the zoom it was rendered at.
+    layout_width: f32,
+    zoom: f32,
 }
 
 /// Renders HTML messages and caches their pictures.
@@ -87,7 +93,7 @@ fn spawn_renderer() -> (Sender<Job>, Receiver<Done>) {
                     email_render::render(&job.html, job.width, job.scale, &job.images)
                 })
                 .unwrap_or_else(|_| Err("renderer panicked".into()));
-                let done = Done { id: job.id, result, max_texture_side: job.max_texture_side };
+                let done = Done { id: job.id, width: job.width, zoom: job.zoom, result, max_texture_side: job.max_texture_side };
                 if done_tx.send(done).is_err() {
                     break;
                 }
@@ -98,7 +104,7 @@ fn spawn_renderer() -> (Sender<Job>, Receiver<Done>) {
     (job_tx, done_rx)
 }
 
-fn upload(ctx: &Context, id: &str, r: Rendered, max_side: usize) -> Shown {
+fn upload(ctx: &Context, id: &str, r: Rendered, max_side: usize, layout_width: u32, zoom: f32) -> Shown {
     let scale = r.phys_h as f32 / r.height;
     let row_bytes = r.phys_w * 4;
     let rows = max_side.clamp(256, 2048);
@@ -113,7 +119,13 @@ fn upload(ctx: &Context, id: &str, r: Rendered, max_side: usize) -> Shown {
             (texture, h as f32 / scale)
         })
         .collect();
-    Shown { strips, size: Vec2::new(r.width, r.height), links: r.links }
+    Shown {
+        strips,
+        size: Vec2::new(r.width, r.height),
+        links: r.links,
+        layout_width: layout_width as f32,
+        zoom,
+    }
 }
 
 impl ImageStore {
@@ -166,7 +178,7 @@ impl ImageStore {
         self.views
             .get(id)
             .and_then(|v| v.shown.as_ref())
-            .map(|s| s.size.y)
+            .map(|s| s.size.y * s.zoom)
     }
 
     /// Collects downloaded images and finished renders. Call once per frame.
@@ -196,7 +208,7 @@ impl ImageStore {
                         fetch_if_remote(&mut self.remote, &self.remote_tx, &url, ctx);
                         view.wanted.insert(url);
                     }
-                    view.shown = Some(upload(ctx, &done.id, rendered, done.max_texture_side));
+                    view.shown = Some(upload(ctx, &done.id, rendered, done.max_texture_side, done.width, done.zoom));
                 }
                 Err(_) => view.failed = true,
             }
@@ -221,14 +233,20 @@ impl ImageStore {
     }
 
     /// Returns the view for a message, submitting a render if it is stale.
-    fn view(&mut self, ctx: &Context, id: &str, html: &str, width: u32) -> &View {
+    fn view(&mut self, ctx: &Context, id: &str, html: &str, column: f32, zoom: f32) -> &View {
         if self.views.len() > 30 && !self.views.contains_key(id) {
             self.views.clear();
             if self.remote.len() > 200 {
                 self.remote.retain(|_, v| v.is_none());
             }
         }
-        let scale = ctx.pixels_per_point();
+        // Like browser zoom: lay out in a narrower (or wider) column, then
+        // magnify, so text reflows. The raster is drawn at the final size.
+        let width = (column / zoom).floor().max(1.0) as u32;
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let scale = (ctx.pixels_per_point() * zoom)
+            .min(max_side as f32 / column.max(1.0) * zoom.max(1.0))
+            .clamp(0.5, 4.0);
         let size = (width, scale.to_bits());
         let stale = match self.views.get(id) {
             Some(v) => v.html.as_str() != html || (!v.in_flight && (v.dirty || v.size != size)),
@@ -252,8 +270,9 @@ impl ImageStore {
                 html: view.html.clone(),
                 width,
                 scale,
+                zoom,
                 images: self.images_for(&view.wanted),
-                max_texture_side: ctx.input(|i| i.max_texture_side),
+                max_texture_side: max_side,
                 ctx: ctx.clone(),
             };
             view.size = size;
@@ -408,9 +427,10 @@ fn segments(line: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
-fn render_plain_message(ui: &mut Ui, p: &Palette, body: &str) {
+fn render_plain_message(ui: &mut Ui, p: &Palette, body: &str, zoom: f32) {
+    let font = 14.5 * zoom;
     if body.trim().is_empty() {
-        ui.label(RichText::new("(This message has no text body)").size(14.0).color(p.text_faint));
+        ui.label(RichText::new("(This message has no text body)").size(14.0 * zoom).color(p.text_faint));
         return;
     }
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -421,7 +441,7 @@ fn render_plain_message(ui: &mut Ui, p: &Palette, body: &str) {
             return;
         }
         let text = std::mem::take(plain);
-        ui.add(egui::Label::new(RichText::new(text).size(14.5).color(p.text)).wrap());
+        ui.add(egui::Label::new(RichText::new(text).size(font).color(p.text)).wrap());
     };
     let mut plain = String::new();
     for line in body.lines() {
@@ -445,10 +465,10 @@ fn render_plain_message(ui: &mut Ui, p: &Palette, body: &str) {
             for (text, href) in parts {
                 match href {
                     Some(href) => {
-                        ui.hyperlink_to(RichText::new(text).size(14.5), href);
+                        ui.hyperlink_to(RichText::new(text).size(font), href);
                     }
                     None => {
-                        ui.label(RichText::new(text).size(14.5).color(p.text));
+                        ui.label(RichText::new(text).size(font).color(p.text));
                     }
                 }
             }
@@ -461,27 +481,46 @@ fn render_plain_message(ui: &mut Ui, p: &Palette, body: &str) {
 // Rendering
 // ----------------------------------------------------------------------
 
-/// Draws a message body into the available width.
-pub fn render_message(ui: &mut Ui, p: &Palette, msg: &MessageFull, images: &mut ImageStore) {
+/// Display factor for a laid-out document at `zoom`. Mail with a fixed width
+/// larger than the column is first shrunk to fit it, then magnified.
+fn display_scale(size_x: f32, layout_width: f32, zoom: f32) -> f32 {
+    let column = layout_width * zoom;
+    let fit = if size_x > layout_width + 1.0 { (column / size_x).min(1.0) } else { 1.0 };
+    zoom * fit
+}
+
+/// Draws a message body into the available width, magnified by `zoom`.
+pub fn render_message(ui: &mut Ui, p: &Palette, msg: &MessageFull, images: &mut ImageStore, zoom: f32) {
     let Some(html) = msg.body_html.as_deref().filter(|h| !h.trim().is_empty()) else {
-        render_plain_message(ui, p, &msg.body_text);
+        render_plain_message(ui, p, &msg.body_text, zoom);
         return;
     };
     let column = ui.available_width().clamp(MIN_COLUMN, MAX_COLUMN).floor();
     let ctx = ui.ctx().clone();
-    let view = images.view(&ctx, &msg.id, html, column as u32);
+    let view = images.view(&ctx, &msg.id, html, column, zoom);
     let Some(shown) = &view.shown else {
         if view.failed {
-            render_plain_message(ui, p, &msg.body_text);
+            render_plain_message(ui, p, &msg.body_text, zoom);
         } else {
             ui.spinner();
         }
         return;
     };
 
-    // Layouts wider than the column are shrunk to fit, never cropped.
-    let zoom = (column / shown.size.x).min(1.0);
-    let (rect, response) = ui.allocate_exact_size(shown.size * zoom, Sense::click());
+    // Layouts wider than the column are shrunk to fit at 100%; zooming past
+    // that scrolls sideways instead of cropping.
+    let factor = display_scale(shown.size.x, shown.layout_width, shown.zoom);
+    if shown.size.x * factor <= column + 1.0 {
+        paint_mail(ui, msg, shown, factor);
+    } else {
+        egui::ScrollArea::horizontal()
+            .id_salt(("mail_zoom_scroll", msg.id.as_str()))
+            .show(ui, |ui| paint_mail(ui, msg, shown, factor));
+    }
+}
+
+fn paint_mail(ui: &mut Ui, msg: &MessageFull, shown: &Shown, factor: f32) {
+    let (rect, response) = ui.allocate_exact_size(shown.size * factor, Sense::click());
     // Mail is designed for a white page, in dark and light theme alike.
     ui.painter().rect_filled(rect, 4.0, Color32::WHITE);
     let clip = ui.clip_rect();
@@ -489,7 +528,7 @@ pub fn render_message(ui: &mut Ui, p: &Palette, msg: &MessageFull, images: &mut 
     for (texture, height) in &shown.strips {
         let strip = Rect::from_min_size(
             Pos2::new(rect.left(), top),
-            Vec2::new(rect.width(), height * zoom),
+            Vec2::new(rect.width(), height * factor),
         );
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         // Skip parts of the message that are scrolled out of view.
@@ -500,7 +539,7 @@ pub fn render_message(ui: &mut Ui, p: &Palette, msg: &MessageFull, images: &mut 
     }
 
     let link = response.hover_pos().and_then(|pos| {
-        let at = (pos - rect.min) / zoom;
+        let at = (pos - rect.min) / factor;
         shown.links.iter().rev().find(|l| {
             l.areas.iter().any(|a| {
                 at.x >= a.x && at.x <= a.x + a.width && at.y >= a.y && at.y <= a.y + a.height
@@ -536,6 +575,18 @@ mod tests {
             .filter_map(|(_, href)| href)
             .collect();
         assert_eq!(links, ["https://example.com/x", "https://www.test.org"]);
+    }
+
+    #[test]
+    fn zoom_magnifies_reflowed_and_fixed_mail() {
+        // Reflowable mail: laid out at column / zoom, so it still fills it.
+        assert!((400.0 * display_scale(400.0, 400.0, 2.0) - 800.0).abs() < 0.5);
+        assert!((1600.0 * display_scale(1600.0, 1600.0, 0.5) - 800.0).abs() < 0.5);
+        // A 600pt table in an 800pt column really doubles.
+        assert!((600.0 * display_scale(600.0, 400.0, 2.0) - 1200.0).abs() < 0.5);
+        // A 1000pt table fits the 500pt column at 100%, and doubles from there.
+        assert!((1000.0 * display_scale(1000.0, 500.0, 1.0) - 500.0).abs() < 0.5);
+        assert!((1000.0 * display_scale(1000.0, 250.0, 2.0) - 1000.0).abs() < 0.5);
     }
 
     #[test]

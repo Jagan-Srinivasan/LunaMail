@@ -9,6 +9,10 @@ Item {
     id: root
     property int unread: 0
     property var items: []
+    property var accounts: []
+    property string account: ""
+    property int viewUnread: 0
+    property string unreadAccount: ""
     property string openId: ""
     property bool syncing: false
     property real askedAt: 0
@@ -46,6 +50,10 @@ Item {
                     const d = JSON.parse(text)
                     root.unread = d.unread || 0
                     root.items = d.items || []
+                    root.accounts = d.accounts || []
+                    root.account = d.selected_account || ""
+                    root.viewUnread = d.view_unread || 0
+                    root.unreadAccount = d.unread_account || ""
                     const waiting = Date.now() / 1000 - root.askedAt < 60 && !d.sync_error && (d.last_sync_completed_at || 0) < root.askedAt
                     root.syncing = !!d.sync_running || waiting
                     root.syncError = d.sync_error || ""
@@ -89,7 +97,7 @@ Item {
                 color: Theme.surfaceVariant
                 implicitHeight: 22
                 implicitWidth: unreadLabel.implicitWidth + 14
-                StyledText { id: unreadLabel; anchors.centerIn: parent; text: root.unread + " unread"; color: Theme.surfaceText; font.pixelSize: 11 }
+                StyledText { id: unreadLabel; anchors.centerIn: parent; text: root.unread + " unread" + (root.unreadAccount ? " · " + root.unreadAccount : ""); color: Theme.surfaceText; font.pixelSize: 11 }
             }
             Item { Layout.fillWidth: true }
         }
@@ -110,7 +118,7 @@ Item {
                 Action { text: root.syncing ? "Checking mail…" : "Check mail"; args: ["sync"]; muted: root.syncing }
             }
             Action { text: "Compose"; args: ["compose"] }
-            Action { text: "Clear unread"; args: ["clear-unread"]; muted: root.unread === 0; visible: root.unread > 0 }
+            Action { text: "Clear unread"; args: ["clear-unread", root.account]; visible: root.viewUnread > 0 }
             Item { Layout.fillWidth: true }
             Rectangle {
                 visible: root.embedded && root.unread > 0
@@ -119,6 +127,38 @@ Item {
                 implicitHeight: 20
                 implicitWidth: badgeLabel.implicitWidth + 12
                 StyledText { id: badgeLabel; anchors.centerIn: parent; text: root.unread + " unread"; color: Theme.surfaceText; font.pixelSize: 10 }
+            }
+        }
+
+        // Account selector: which inbox is listed below. The unread badge is
+        // set separately, in LunaMail's Settings.
+        Flow {
+            visible: root.accounts.length > 0
+            Layout.fillWidth: true
+            spacing: 6
+            Repeater {
+                model: [{ id: "", email: "All accounts", unread: 0 }].concat(root.accounts)
+                delegate: Rectangle {
+                    id: chip
+                    required property var modelData
+                    readonly property bool current: root.account === modelData.id
+                    radius: 11
+                    implicitHeight: 22
+                    implicitWidth: chipLabel.implicitWidth + 16
+                    color: current ? Theme.primary : Theme.surfaceVariant
+                    StyledText {
+                        id: chipLabel
+                        anchors.centerIn: parent
+                        text: chip.modelData.email + (chip.modelData.unread > 0 ? " (" + chip.modelData.unread + ")" : "")
+                        color: chip.current ? "white" : Theme.surfaceText
+                        font.pixelSize: 11
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: { root.account = chip.modelData.id; root.openId = ""; root.act(["select-account", chip.modelData.id]) }
+                    }
+                }
             }
         }
 
@@ -150,6 +190,14 @@ Item {
                 color: expanded ? Theme.surfaceVariant : (modelData.unread ? Theme.surface : "transparent")
                 border.width: modelData.unread ? 1 : 0
                 border.color: Theme.surfaceVariantText
+
+                // Declared first so it sits underneath: the action links on
+                // top keep their own clicks, anywhere else expands the card.
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: { if (!mail.expanded) root.act(["open", mail.modelData.account, mail.modelData.id]); root.openId = mail.expanded ? "" : mail.modelData.id }
+                }
 
                 ColumnLayout {
                     id: mailContent
@@ -217,7 +265,6 @@ Item {
                                 elide: Text.ElideRight
                             }
                         }
-                        TapHandler { onTapped: { if (!mail.expanded) root.act(["open", mail.modelData.account, mail.modelData.id]); root.openId = mail.expanded ? "" : mail.modelData.id } }
                     }
 
                     RowLayout {

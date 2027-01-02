@@ -29,6 +29,9 @@ litehtml = { version = "0.2.9", features = ["pixbuf", "email"] }
 open.workspace = true
 reqwest.workspace = true
 url.workspace = true
+hayro = "0.10"
+calamine = "0.41"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"

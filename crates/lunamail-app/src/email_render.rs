@@ -192,7 +192,9 @@ pub fn render(
         (doc.width(), doc.height())
     };
     let out_w = content_w.ceil().clamp(width as f32, MAX_LOGICAL_W);
-    let out_h = content_h.ceil().clamp(1.0, (MAX_PHYS_H / scale).floor());
+    let out_h = content_h.ceil().clamp(1.0, MAX_PHYS_H);
+    // Very long or very wide messages are drawn less sharply, never cut off.
+    let scale = scale.min(MAX_PHYS_H / out_h).min(MAX_LOGICAL_W * 3.0 / out_w);
 
     // Second pass: paint at the measured size.
     container.resize_with_scale(out_w as u32, out_h as u32, scale);

@@ -8,6 +8,9 @@ PlasmoidItem {
     id: root
     property int unread: 0
     property var items: []
+    property var accounts: []
+    property string account: ""
+    property int viewUnread: 0
     property string openId: ""
     property bool syncing: false
     property string syncError: ""
@@ -22,7 +25,7 @@ PlasmoidItem {
         onNewData: (source, data) => {
             disconnectSource(source)
             if (source.endsWith("--widget-json")) {
-                try { const d = JSON.parse(data.stdout); root.unread = d.unread || 0; root.items = d.items || []; root.syncing = !!d.sync_running; root.syncError = d.sync_error || "" } catch (e) {}
+                try { const d = JSON.parse(data.stdout); root.unread = d.unread || 0; root.items = d.items || []; root.accounts = d.accounts || []; root.account = d.selected_account || ""; root.viewUnread = d.view_unread || 0; root.syncing = !!d.sync_running; root.syncError = d.sync_error || "" } catch (e) {}
             }
         }
     }
@@ -36,7 +39,21 @@ PlasmoidItem {
             RowLayout {
                 PC.Label { text: "LunaMail"; font.bold: true; font.pointSize: 15 }
                 PC.Label { text: root.unread + " unread"; opacity: 0.75; Layout.fillWidth: true }
-                PC.Button { text: "Clear unread"; visible: root.unread > 0; onClicked: root.act(["clear-unread"]) }
+                PC.Button { text: "Clear unread"; visible: root.viewUnread > 0; onClicked: root.act(["clear-unread", root.account]) }
+            }
+            Flow {
+                visible: root.accounts.length > 0
+                Layout.fillWidth: true; spacing: 4
+                Repeater {
+                    model: [{ id: "", email: "All accounts", unread: 0 }].concat(root.accounts)
+                    delegate: PC.Button {
+                        required property var modelData
+                        text: modelData.email + (modelData.unread > 0 ? " (" + modelData.unread + ")" : "")
+                        highlighted: root.account === modelData.id
+                        down: root.account === modelData.id
+                        onClicked: { root.account = modelData.id; root.openId = ""; root.act(["select-account", modelData.id]) }
+                    }
+                }
             }
             RowLayout {
                 PC.Button { text: root.syncing ? "↻ Checking mail…" : "↻ Check mail"; enabled: !root.syncing; onClicked: root.act(["sync"]) }
@@ -53,13 +70,11 @@ PlasmoidItem {
                         width: ListView.view.width; height: content.implicitHeight + 16; radius: 8
                         color: mail.modelData.unread ? Qt.rgba(0.4,0.5,0.7,0.12) : "transparent"
                         border.width: mail.modelData.unread ? 1 : 0; border.color: palette.mid
+                        // Underneath the content, so the buttons keep their clicks.
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openId = root.openId === mail.modelData.id ? "" : mail.modelData.id }
                         ColumnLayout {
                             id: content; anchors.fill: parent; anchors.margins: 8; spacing: 3
-                            PC.ItemDelegate {
-                                Layout.fillWidth: true; implicitHeight: 24
-                                onClicked: root.openId = root.openId === mail.modelData.id ? "" : mail.modelData.id
-                                contentItem: PC.Label { text: (mail.modelData.unread ? "●  " : "") + (mail.modelData.from || "Unknown sender"); font.bold: mail.modelData.unread; elide: Text.ElideRight }
-                            }
+                            PC.Label { Layout.fillWidth: true; text: (mail.modelData.unread ? "●  " : "") + (mail.modelData.from || "Unknown sender"); font.bold: mail.modelData.unread; elide: Text.ElideRight }
                             PC.Label { Layout.fillWidth: true; text: mail.modelData.subject || "(No subject)"; font.bold: mail.modelData.unread; elide: Text.ElideRight }
                             PC.Label { Layout.fillWidth: true; text: mail.modelData.body || ""; opacity: 0.7; wrapMode: Text.Wrap; maximumLineCount: root.openId === mail.modelData.id ? 8 : 1; elide: Text.ElideRight }
                             RowLayout {

@@ -38,10 +38,20 @@ export default class LunaMail extends Extension {
                 const sync = menu.addAction(data.sync_running ? '↻ Checking mail…' : 'Check mail', () => { if (!data.sync_running) this._act('sync'); });
                 sync.sensitive = !data.sync_running;
                 menu.addAction('Compose', () => this._act('compose'));
-                if ((data.unread ?? 0) > 0)
-                    menu.addAction('Clear unread', () => this._act('clear-unread'));
+                const selected = data.selected_account ?? '';
+                if ((data.view_unread ?? 0) > 0)
+                    menu.addAction('Clear unread', () => this._act('clear-unread', selected));
                 if (data.sync_error)
                     menu.addMenuItem(new PopupMenu.PopupMenuItem(`Sync error: ${data.sync_error.slice(0, 90)}`, {reactive: false}));
+                const accounts = data.accounts ?? [];
+                if (accounts.length > 0) {
+                    menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+                    for (const a of [{id: '', email: 'All accounts', unread: 0}, ...accounts]) {
+                        const item = menu.addAction(a.unread > 0 ? `${a.email} (${a.unread})` : a.email,
+                            () => this._act('select-account', a.id));
+                        item.setOrnament(a.id === selected ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+                    }
+                }
                 menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 for (const m of (data.items ?? []).slice(0, 10)) {
                     const sender = (m.from || 'Unknown sender').slice(0, 32);

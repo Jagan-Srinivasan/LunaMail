@@ -2,6 +2,7 @@
 //! The UI thread sends `Command` values and receives `Event` values; it never
 //! blocks on the network.
 
+use crate::thumbnail::{Kind, Preview};
 use lunamail_core::sync::{self, SharedState, SyncReport};
 use lunamail_core::{Account, Draft, ThreadDetail, ThreadSummary};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +55,7 @@ pub enum Command {
     OpenAttachment { request: u64, account_id: String, message_id: String, attachment_id: String, filename: String },
     SaveAttachment { request: u64, account_id: String, message_id: String, attachment_id: String, filename: String, path: String },
     FetchInline { account_id: String, message_id: String, attachment_id: String, content_id: String, mime: String },
+    Thumbnail { key: String, account_id: String, message_id: String, attachment_id: String, filename: String, kind: Kind },
 }
 
 #[derive(Debug)]
@@ -79,6 +81,7 @@ pub enum Event {
     SentFailed { request: u64 },
     DraftSaved { request: u64, draft_id: String },
     AttachmentOpened { request: u64, ok: bool, message: String },
+    Thumbnail { key: String, preview: Option<Preview> },
     InlineImage { content_id: String, mime: String, bytes: Vec<u8> },
     Toast { message: String, error: bool },
 }
@@ -158,6 +161,8 @@ pub fn spawn(state: SharedState, interval_secs: u64, cache_days: u32) -> Worker 
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_sync_ms: i64 = 0;
         let mut cancel_sign_in: Option<Arc<tokio::sync::Notify>> = None;
+        // Previews are downloaded two at a time, without holding up commands.
+        let thumbnail_slots = Arc::new(tokio::sync::Semaphore::new(2));
 
         // Initial refresh so the UI can paint cached mail before any network work.
         let _ = evt_tx.send(Event::Refresh);
@@ -493,6 +498,25 @@ pub fn spawn(state: SharedState, interval_secs: u64, cache_days: u32) -> Worker 
                                     Err(e) => { let _ = evt_tx.send(Event::AttachmentOpened { request, ok: false, message: format!("Could not download: {e}") }); }
                                 }
                             }
+                        }
+                        Command::Thumbnail { key, account_id, message_id, attachment_id, filename, kind } => {
+                            let account = account_by_id(&state, &account_id);
+                            let (st, tx, slots) = (state.clone(), evt_tx.clone(), thumbnail_slots.clone());
+                            tokio::spawn(async move {
+                                let _slot = slots.acquire_owned().await;
+                                let bytes = match account {
+                                    Some(account) => sync::fetch_attachment(&st, &account, &message_id, &attachment_id).await.ok(),
+                                    None => None,
+                                };
+                                let preview = match bytes {
+                                    Some(bytes) => tokio::task::spawn_blocking(move || crate::thumbnail::in_child(kind, &filename, bytes))
+                                        .await
+                                        .ok()
+                                        .flatten(),
+                                    None => None,
+                                };
+                                let _ = tx.send(Event::Thumbnail { key, preview });
+                            });
                         }
                         Command::FetchInline { account_id, message_id, attachment_id, content_id, mime } => {
                             if let Some(account) = account_by_id(&state, &account_id) {

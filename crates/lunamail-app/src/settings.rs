@@ -27,6 +27,19 @@ pub const CACHE_DAY_OPTIONS: [(u32, &str); 7] = [
     (270, "Last 9 months"),
     (365, "Last year"),
 ];
+/// Sizes offered by the mail zoom buttons.
+pub const MAIL_ZOOM_STEPS: [f32; 12] = [0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+/// The next zoom step above (`up`) or below the current one.
+pub fn step_zoom(current: f32, up: bool) -> f32 {
+    let next = if up {
+        MAIL_ZOOM_STEPS.iter().find(|z| **z > current + 0.001)
+    } else {
+        MAIL_ZOOM_STEPS.iter().rev().find(|z| **z < current - 0.001)
+    };
+    next.copied().unwrap_or(current)
+}
+
 /// Default cache period: 30 days.
 pub const DEFAULT_CACHE_DAYS: u32 = 30;
 
@@ -56,6 +69,10 @@ pub struct Settings {
     pub skin: Option<String>,
     /// Sender emails hidden from the list ("Block sender").
     pub blocked_senders: Vec<String>,
+    /// Size of message bodies in the reader. The rest of the app is unaffected.
+    pub mail_zoom: f32,
+    /// Account whose unread count the desktop widgets show. `None` means all.
+    pub widget_unread_account: Option<String>,
 }
 
 impl Default for Settings {
@@ -80,6 +97,8 @@ impl Default for Settings {
             cache_days: DEFAULT_CACHE_DAYS,
             skin: None,
             blocked_senders: Vec::new(),
+            mail_zoom: 1.0,
+            widget_unread_account: None,
         }
     }
 }
@@ -180,6 +199,11 @@ impl Settings {
         if !CACHE_DAY_OPTIONS.iter().any(|(days, _)| *days == settings.cache_days) {
             settings.cache_days = DEFAULT_CACHE_DAYS;
         }
+        settings.mail_zoom = if settings.mail_zoom.is_finite() {
+            settings.mail_zoom.clamp(MAIL_ZOOM_STEPS[0], MAIL_ZOOM_STEPS[MAIL_ZOOM_STEPS.len() - 1])
+        } else {
+            1.0
+        };
         settings.wheel_scroll_speed = if settings.wheel_scroll_speed.is_finite() {
             settings
                 .wheel_scroll_speed
@@ -214,5 +238,18 @@ impl Settings {
                 let _ = std::fs::rename(temporary, path);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_steps_stop_at_the_ends() {
+        assert_eq!(step_zoom(1.0, true), 1.1);
+        assert_eq!(step_zoom(1.0, false), 0.9);
+        assert_eq!(step_zoom(3.0, true), 3.0);
+        assert_eq!(step_zoom(0.5, false), 0.5);
     }
 }

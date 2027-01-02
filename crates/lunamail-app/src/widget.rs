@@ -25,14 +25,39 @@ pub fn set_sync_status(running: bool, error: Option<&str>) {
 }
 fn age(p: &std::path::Path) -> Option<Duration> { p.metadata().ok()?.modified().ok()?.elapsed().ok() }
 
-/// `--widget-json`: newest inbox threads of all accounts.
-pub fn print_json(db: &Db) {
+/// The account whose inbox the widgets list; chosen in the widget itself.
+fn selection_path() -> PathBuf { crate::settings::data_dir().join("widget-account") }
+
+fn selected_account() -> String {
+    std::fs::read_to_string(selection_path()).unwrap_or_default().trim().to_string()
+}
+
+/// What the widgets show. `badge` is the account chosen in Settings for the
+/// unread count (`None`: all); `selected` is the account listed (empty: all).
+/// The two are independent. Unknown (removed) accounts fall back to all.
+fn inbox_view(db: &Db, badge: Option<&str>, selected: &str) -> serde_json::Value {
+    let accounts = db.accounts().unwrap_or_default();
+    let known = |id: &str| accounts.iter().any(|a| a.id == id);
+    let badge = badge.filter(|id| known(id));
+    let selected = if known(selected) { selected } else { "" };
     let mut items = Vec::new();
-    let mut unread = 0;
-    for a in db.accounts().unwrap_or_default() {
-        let threads = db.list_threads(&a.id, Some("INBOX"), None, 2000, 0).unwrap_or_default();
-        unread += threads.iter().filter(|t| t.unread).count();
-        for t in threads.into_iter().take(10) {
+    let mut list = Vec::new();
+    let (mut unread, mut view_unread) = (0, 0);
+    let mut unread_account = "";
+    for a in &accounts {
+        let count = db.unread_inbox_count(&a.id).unwrap_or_default();
+        list.push(serde_json::json!({"id": a.id, "email": a.email, "unread": count}));
+        if badge.map_or(true, |id| id == a.id) {
+            unread += count;
+        }
+        if badge == Some(a.id.as_str()) {
+            unread_account = &a.email;
+        }
+        if !selected.is_empty() && selected != a.id {
+            continue;
+        }
+        view_unread += count;
+        for t in db.list_threads(&a.id, Some("INBOX"), None, 15, 0).unwrap_or_default() {
             let body: String = db.thread_detail(&a.id, &t.id).ok().flatten()
                 .and_then(|d| d.messages.last().map(|m| m.body_text.chars().take(600).collect()))
                 .filter(|b: &String| !b.trim().is_empty())
@@ -50,14 +75,22 @@ pub fn print_json(db: &Db) {
     }
     items.sort_by_key(|i| std::cmp::Reverse(i["date"].as_i64()));
     items.truncate(15);
+    serde_json::json!({"unread": unread, "unread_account": unread_account, "view_unread": view_unread,
+        "accounts": list, "selected_account": selected, "items": items})
+}
+
+/// `--widget-json`: newest inbox threads of the selected account, or of all.
+pub fn print_json(db: &Db) {
+    let settings = crate::settings::Settings::load();
+    let mut view = inbox_view(db, settings.widget_unread_account.as_deref(), &selected_account());
     let status: serde_json::Value = std::fs::read_to_string(status_path()).ok()
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({"sync_running": false, "sync_error": null}));
     let fresh = status["updated_at"].as_i64().is_some_and(|t| chrono::Utc::now().timestamp() - t < 600);
-    println!("{}", serde_json::json!({"unread": unread, "items": items,
-        "sync_running": fresh && status["sync_running"].as_bool().unwrap_or(false),
-        "sync_started_at": status["sync_started_at"].as_i64().unwrap_or(0),
-        "last_sync_completed_at": status["last_sync_completed_at"].as_i64().unwrap_or(0),
-        "sync_error": status["sync_error"].as_str()}));
+    view["sync_running"] = (fresh && status["sync_running"].as_bool().unwrap_or(false)).into();
+    view["sync_started_at"] = status["sync_started_at"].as_i64().unwrap_or(0).into();
+    view["last_sync_completed_at"] = status["last_sync_completed_at"].as_i64().unwrap_or(0).into();
+    view["sync_error"] = status["sync_error"].as_str().into();
+    println!("{view}");
 }
 
 fn enqueue(args: &[String]) -> std::io::Result<()> {
@@ -68,13 +101,21 @@ fn enqueue(args: &[String]) -> std::io::Result<()> {
 
 /// `--widget-action NAME [ACCOUNT THREAD]`: queue it, starting the app if needed.
 pub fn queue(db: &Db, args: &[String]) -> std::io::Result<()> {
+    // Switching the listed account only concerns the widgets: no app needed.
+    if args.first().map(String::as_str) == Some("select-account") {
+        std::fs::create_dir_all(crate::settings::data_dir())?;
+        return std::fs::write(selection_path(), args.get(1).map(String::as_str).unwrap_or_default());
+    }
     let clear_unread = args.first().map(String::as_str) == Some("clear-unread");
     if clear_unread {
         // Clear the local cache right away so the widget updates itself and
         // does not need to start the app. A running app still receives the
         // queued command and syncs the change to Gmail.
+        let only = args.get(1).map(String::as_str).unwrap_or_default();
         for account in db.accounts().unwrap_or_default() {
-            let _ = db.mark_inbox_read(&account.id);
+            if only.is_empty() || only == account.id {
+                let _ = db.mark_inbox_read(&account.id);
+            }
         }
     }
     enqueue(args)?;
@@ -133,5 +174,42 @@ pub fn install(target: &str) -> std::io::Result<()> {
             put(dir.clone(), "metadata.json", include_str!("../widgets/plasma.json"))?;
             put(dir, "contents/ui/main.qml", include_str!("../widgets/plasma.qml"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lunamail_core::{Account, ThreadSummary};
+
+    fn db() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        for (id, unread) in [("one", 2), ("two", 1)] {
+            db.upsert_account(&Account { id: id.into(), email: format!("{id}@example.com"), name: id.into(), picture: None, added_at: 1 }).unwrap();
+            for n in 0..unread {
+                let thread = ThreadSummary {
+                    id: format!("{id}-{n}"), account_id: id.into(), subject: "s".into(), snippet: "s".into(),
+                    from_name: "f".into(), from_email: "f@example.com".into(), participants: vec![],
+                    date: n, unread: true, starred: false, important: false, has_attachment: false,
+                    label_ids: vec!["INBOX".into(), "UNREAD".into()], message_count: 1,
+                };
+                db.upsert_thread(&thread, &[]).unwrap();
+            }
+        }
+        db
+    }
+
+    #[test]
+    fn badge_and_listed_account_are_independent() {
+        let db = db();
+        let all = inbox_view(&db, None, "");
+        assert_eq!((all["unread"].as_u64(), all["items"].as_array().unwrap().len()), (Some(3), 3));
+        let listed = inbox_view(&db, None, "two");
+        assert_eq!((listed["unread"].as_u64(), listed["view_unread"].as_u64()), (Some(3), Some(1)));
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        let badge = inbox_view(&db, Some("one"), "two");
+        assert_eq!((badge["unread"].as_u64(), badge["unread_account"].as_str()), (Some(2), Some("one@example.com")));
+        let removed = inbox_view(&db, Some("gone"), "gone");
+        assert_eq!((removed["unread"].as_u64(), removed["selected_account"].as_str()), (Some(3), Some("")));
     }
 }

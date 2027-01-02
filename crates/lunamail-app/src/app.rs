@@ -1,8 +1,9 @@
 use crate::compose;
+use crate::attachment_cards;
 use crate::html_view;
 use crate::icons::{self, Icon};
 use crate::notify;
-use crate::settings::{
+use crate::settings::{step_zoom, 
     Settings, ThemeMode, CACHE_DAY_OPTIONS, DEFAULT_TRACKPAD_SCROLL_SPEED,
     DEFAULT_WHEEL_SCROLL_SPEED, TRACKPAD_SCROLL_RANGE, WHEEL_SCROLL_RANGE,
 };
@@ -717,6 +718,7 @@ pub struct LunaApp {
     sidebar_collapsed: bool,
     images: html_view::ImageStore,
     avatars: crate::avatars::AvatarStore,
+    thumbs: attachment_cards::ThumbStore,
     /// Measured heights of reader message cards, so off-screen cards are skipped.
     reader_heights: std::collections::HashMap<String, ReaderHeights>,
     inbox_scroll: SmoothScroll,
@@ -811,6 +813,7 @@ impl LunaApp {
             sidebar_collapsed,
             images: html_view::ImageStore::new(),
             avatars: crate::avatars::AvatarStore::new(),
+            thumbs: Default::default(),
             reader_heights: std::collections::HashMap::new(),
             inbox_scroll: SmoothScroll::default(),
             reader_scroll: SmoothScroll::default(),
@@ -1300,6 +1303,7 @@ impl LunaApp {
         self.last_theme_key = None;
         self.logo_tex = None;
         self.images = html_view::ImageStore::new();
+        self.thumbs = Default::default();
         self.avatars = crate::avatars::AvatarStore::new();
     }
 
@@ -1516,6 +1520,7 @@ impl LunaApp {
             .map(|d| d.summary.unread)
             .unwrap_or(false);
         self.selected_id = Some(thread_id.clone());
+        self.thumbs.retry_failed();
         self.reader_original = None;
         self.loading_thread = true;
         if let Some(cached) = self
@@ -1690,6 +1695,7 @@ impl LunaApp {
                     self.selected_id = None;
                     self.compose = None;
                     self.images = html_view::ImageStore::new();
+                    self.thumbs = Default::default();
                     self.avatars = crate::avatars::AvatarStore::new();
                     self.reader_heights.clear();
                     self.storage_confirm = None;
@@ -1766,6 +1772,10 @@ impl LunaApp {
                         }
                     }
                     self.needs_refresh = true;
+                }
+                Event::Thumbnail { key, preview } => {
+                    self.thumbs.finish(ctx, key, preview);
+                    ctx.request_repaint();
                 }
                 Event::InlineImage { content_id, mime, bytes } => {
                     self.images.register_cid_data(&content_id, &mime, &bytes);
@@ -1881,6 +1891,9 @@ impl LunaApp {
                 "sync" => self.send(Command::Sync { notify: true }),
                 "clear-unread" => {
                     for account in self.state.db.accounts().unwrap_or_default() {
+                        if !account_id.is_empty() && account.id != account_id {
+                            continue;
+                        }
                         for thread in self.state.db.list_threads(&account.id, Some("INBOX"), None, 2000, 0).unwrap_or_default() {
                             if thread.unread {
                                 self.send(Command::MarkRead { account_id: account.id.clone(), thread_id: thread.id, unread: false });
@@ -3571,6 +3584,35 @@ impl LunaApp {
         }
     }
 
+    /// − 100% + Reset for message bodies only; the rest of the app keeps its size.
+    fn mail_zoom_controls(&mut self, ui: &mut Ui, p: &Palette) {
+        let zoom = self.settings.mail_zoom;
+        let mut next = zoom;
+        let button = |text: &str, width: f32| {
+            egui::Button::new(RichText::new(text).size(13.0).color(p.text_dim))
+                .fill(p.surface_alt)
+                .corner_radius(CornerRadius::same(14))
+                .min_size(Vec2::new(width, 28.0))
+        };
+        if ui.add(button("−", 28.0)).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Zoom out mail (Ctrl+Shift+−)").clicked() {
+            next = step_zoom(zoom, false);
+        }
+        let percent = format!("{:.0}%", zoom * 100.0);
+        if ui.add(button(&percent, 52.0)).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Reset mail zoom").clicked() {
+            next = 1.0;
+        }
+        if ui.add(button("+", 28.0)).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Zoom in mail (Ctrl+Shift++)").clicked() {
+            next = step_zoom(zoom, true);
+        }
+        if ui.add_enabled(zoom != 1.0, button("Reset", 56.0)).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Reset mail size to 100%").clicked() {
+            next = 1.0;
+        }
+        if next != zoom {
+            self.settings.mail_zoom = next;
+            self.settings.save();
+        }
+    }
+
     fn ui_reader(&mut self, ui: &mut Ui, p: &Palette, show_back: bool) {
         ui.add_space(10.0);
         // Take the thread out so each frame does not clone all message bodies.
@@ -3877,6 +3919,8 @@ impl LunaApp {
                     }
                 });
             });
+            ui.add_space(6.0);
+            self.mail_zoom_controls(ui, p);
         });
         ui.add_space(2.0);
 
@@ -3927,7 +3971,7 @@ impl LunaApp {
                                     .rendered_height(&m.id)
                                     .map(f32::to_bits)
                                     .unwrap_or(0);
-                                (m.body_text.len(), m.body_html.as_deref().map_or(0, str::len), h)
+                                (m.body_text.len(), m.body_html.as_deref().map_or(0, str::len), h ^ self.settings.mail_zoom.to_bits().rotate_left(7))
                             })
                             .collect();
                         let cached = cached_heights
@@ -4176,7 +4220,7 @@ impl LunaApp {
                                                 ui.add_space(body_left);
                                                 ui.vertical(|ui| {
                                                     ui.set_width(body_w);
-                                                    html_view::render_message(ui, p, msg, &mut self.images);
+                                                    html_view::render_message(ui, p, msg, &mut self.images, self.settings.mail_zoom);
                                                 });
                                             });
                                         });
@@ -4201,107 +4245,49 @@ impl LunaApp {
                                                         .color(p.text_dim),
                                                 );
                                                 ui.add_space(8.0);
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-                                                    for att in visible_attachments {
-                                                        Frame::new()
-                                                            .fill(p.surface_alt)
-                                                            .stroke(Stroke::new(1.0, p.border))
-                                                            .corner_radius(CornerRadius::same(12))
-                                                            .inner_margin(Margin::symmetric(12, 10))
-                                                            .show(ui, |ui| {
-                                                                ui.set_min_width(180.0);
-                                                                ui.horizontal(|ui| {
-                                                                    ui.label(
-                                                                        RichText::new("◆")
-                                                                            .size(12.0)
-                                                                            .color(p.accent),
-                                                                    );
-                                                                    ui.vertical(|ui| {
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                RichText::new(&att.filename)
-                                                                                    .size(12.5)
-                                                                                    .color(p.text),
-                                                                            )
-                                                                            .truncate(),
-                                                                        );
-                                                                        ui.label(
-                                                                            RichText::new(theme::human_size(att.size))
-                                                                                .size(11.0)
-                                                                                .color(p.text_faint),
-                                                                        );
+                                                ui.spacing_mut().item_spacing.y = 10.0;
+                                                for row in visible_attachments.chunks(attachment_cards::per_row(ui.available_width())) {
+                                                ui.horizontal_top(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = attachment_cards::GAP;
+                                                    for &att in row {
+                                                        let Some(event) = attachment_cards::card(ui, p, &account.id, att, &mut self.thumbs) else {
+                                                            continue;
+                                                        };
+                                                        let account_id = account.id.clone();
+                                                        let message_id = att.message_id.clone();
+                                                        let attachment_id = att.attachment_id.clone();
+                                                        let filename = att.filename.clone();
+                                                        match event {
+                                                            attachment_cards::CardEvent::Load { key, kind } => {
+                                                                let _ = self.cmd.send(Command::Thumbnail {
+                                                                    key, account_id, message_id, attachment_id, filename, kind,
+                                                                });
+                                                            }
+                                                            attachment_cards::CardEvent::Open => {
+                                                                action = Some(Box::new(move |app: &mut Self| {
+                                                                    app.next_request += 1;
+                                                                    let request = app.next_request;
+                                                                    app.send(Command::OpenAttachment {
+                                                                        request, account_id, message_id, attachment_id, filename,
                                                                     });
-                                                                });
-                                                                ui.add_space(6.0);
-                                                                ui.horizontal(|ui| {
-                                                                    let open_btn = egui::Button::new(
-                                                                        RichText::new("Open").size(11.5).color(p.accent),
-                                                                    )
-                                                                    .fill(p.accent_soft)
-                                                                    .corner_radius(CornerRadius::same(10))
-                                                                    .min_size(Vec2::new(0.0, 28.0));
-                                                                    if ui
-                                                                        .add(open_btn)
-                                                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                                                        .clicked()
-                                                                    {
-                                                                        let acc = account.id.clone();
-                                                                        let mid = att.message_id.clone();
-                                                                        let aid = att.attachment_id.clone();
-                                                                        let fname = att.filename.clone();
-                                                                        action = Some(Box::new(move |app: &mut Self| {
-                                                                            app.next_request += 1;
-                                                                            let request = app.next_request;
-                                                                            app.send(Command::OpenAttachment {
-                                                                                request,
-                                                                                account_id: acc,
-                                                                                message_id: mid,
-                                                                                attachment_id: aid,
-                                                                                filename: fname,
-                                                                            });
-                                                                        }));
-                                                                    }
-                                                                    let save_btn = egui::Button::new(
-                                                                        RichText::new("Save").size(11.5).color(p.text_dim),
-                                                                    )
-                                                                    .fill(p.surface)
-                                                                    .stroke(Stroke::new(1.0, p.border))
-                                                                    .corner_radius(CornerRadius::same(10))
-                                                                    .min_size(Vec2::new(0.0, 28.0));
-                                                                    if ui
-                                                                        .add(save_btn)
-                                                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                                                        .clicked()
-                                                                    {
-                                                                        let acc = account.id.clone();
-                                                                        let mid = att.message_id.clone();
-                                                                        let aid = att.attachment_id.clone();
-                                                                        let fname = att.filename.clone();
-                                                                        if let Some(path) = rfd::FileDialog::new()
-                                                                            .set_file_name(&fname)
-                                                                            .save_file()
-                                                                        {
-                                                                            let path_str = path.to_string_lossy().to_string();
-                                                                            let fname2 = fname.clone();
-                                                                            action = Some(Box::new(move |app: &mut Self| {
-                                                                                app.next_request += 1;
-                                                                                let request = app.next_request;
-                                                                                app.send(Command::SaveAttachment {
-                                                                                    request,
-                                                                                    account_id: acc,
-                                                                                    message_id: mid,
-                                                                                    attachment_id: aid,
-                                                                                    filename: fname2,
-                                                                                    path: path_str,
-                                                                                });
-                                                                            }));
-                                                                        }
-                                                                    }
-                                                                });
-                                                            });
+                                                                }));
+                                                            }
+                                                            attachment_cards::CardEvent::Save => {
+                                                                if let Some(path) = rfd::FileDialog::new().set_file_name(&filename).save_file() {
+                                                                    let path = path.to_string_lossy().to_string();
+                                                                    action = Some(Box::new(move |app: &mut Self| {
+                                                                        app.next_request += 1;
+                                                                        let request = app.next_request;
+                                                                        app.send(Command::SaveAttachment {
+                                                                            request, account_id, message_id, attachment_id, filename, path,
+                                                                        });
+                                                                    }));
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 });
+                                                }
                                             });
                                     }
                                 });
@@ -5825,6 +5811,20 @@ impl LunaApp {
                         {
                             let mut pick = None;
                             settings_card(ui, p, "Desktop widgets", |ui| {
+                                ui.label(RichText::new("Unread count shown in widgets").size(12.5).color(p.text_dim));
+                                let mut choice = self.settings.widget_unread_account.clone()
+                                    .filter(|id| self.accounts.iter().any(|a| &a.id == id));
+                                let before = choice.clone();
+                                ui.radio_value(&mut choice, None, "All accounts");
+                                for account in &self.accounts {
+                                    ui.radio_value(&mut choice, Some(account.id.clone()), account.email.as_str());
+                                }
+                                if choice != before {
+                                    self.settings.widget_unread_account = choice;
+                                    self.settings.save();
+                                }
+                                ui.add_space(10.0);
+                                ui.label(RichText::new("After updating LunaMail, install your widget again to get the new version.").size(11.5).color(p.text_faint));
                                 for (id, name, next) in [
                                     ("dms", "DMS bar and desktop widgets", "In DMS Settings, scan for plugins, enable both, then add them"),
                                     ("gnome", "GNOME top bar extension", "Log out and in, then enable LunaMail in Extensions"),
@@ -5986,6 +5986,7 @@ impl LunaApp {
                                     self.selected = None;
                                     self.selected_id = None;
                                     self.images = html_view::ImageStore::new();
+                                    self.thumbs = Default::default();
                                     self.avatars = crate::avatars::AvatarStore::new();
                                     self.reader_heights.clear();
                                     self.needs_refresh = true;
@@ -8154,6 +8155,19 @@ fn divider(ui: &mut Ui, p: &Palette, inset: f32) {
     });
 }
 
+/// Ctrl+Shift+Plus / Minus: `Some(true)` to enlarge the mail body, `Some(false)`
+/// to shrink it. Must run before egui's own end-of-frame zoom, which ignores
+/// Shift and would otherwise resize the whole app as well.
+fn mail_zoom_shortcut(ctx: &Context) -> Option<bool> {
+    let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    ctx.input_mut(|i| {
+        // "+" arrives as Plus or Equals, depending on the keyboard layout.
+        let plus = i.consume_key(modifiers, egui::Key::Plus) | i.consume_key(modifiers, egui::Key::Equals);
+        let minus = i.consume_key(modifiers, egui::Key::Minus);
+        (plus || minus).then_some(plus)
+    })
+}
+
 fn settings_card(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(p.surface)
@@ -8170,6 +8184,10 @@ fn settings_card(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Ui
 
 impl eframe::App for LunaApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if let Some(up) = mail_zoom_shortcut(ui.ctx()) {
+            self.settings.mail_zoom = step_zoom(self.settings.mail_zoom, up);
+            self.settings.save();
+        }
         let ctx = ui.ctx().clone();
         self.handle_clipboard(&ctx);
         // Keep painting every frame while the user scrolls, so scrolling runs at
@@ -8590,5 +8608,35 @@ mod scroll_tests {
         let cur = s.current;
         s.finish(cur + 0.4, 1500.0, 500.0);
         assert_eq!(s.current, cur);
+    }
+}
+
+#[cfg(test)]
+mod zoom_shortcut_tests {
+    use super::*;
+
+    fn press(key: egui::Key, modifiers: egui::Modifiers) -> (Option<bool>, f32) {
+        let ctx = Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+            ..Default::default()
+        };
+        let mut result = None;
+        ctx.run_ui(input, |ui| result = mail_zoom_shortcut(ui.ctx())).textures_delta.clear();
+        // A zoom change made at the end of a pass applies on the next one.
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        (result, ctx.zoom_factor())
+    }
+
+    #[test]
+    fn ctrl_shift_resizes_mail_but_not_the_app() {
+        let keys = egui::Modifiers::COMMAND | egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        assert_eq!(press(egui::Key::Plus, keys), (Some(true), 1.0));
+        assert_eq!(press(egui::Key::Equals, keys), (Some(true), 1.0));
+        assert_eq!(press(egui::Key::Minus, keys), (Some(false), 1.0));
+        // Without Shift the keys keep their old meaning.
+        let (result, app_zoom) = press(egui::Key::Plus, egui::Modifiers::COMMAND | egui::Modifiers::CTRL);
+        assert_eq!(result, None);
+        assert!(app_zoom > 1.0);
     }
 }
