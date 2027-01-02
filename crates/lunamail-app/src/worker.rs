@@ -13,6 +13,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 pub enum TrayAction {
     Open,
     OpenThread { account_id: String, thread_id: String },
+    MarkRead { account_id: String, thread_id: String },
     CheckMail,
     TogglePause,
     Quit,
@@ -432,7 +433,12 @@ pub fn spawn(state: SharedState, interval_secs: u64, cache_days: u32) -> Worker 
                                     Ok(bytes) => {
                                         let dir = std::env::temp_dir().join("lunamail-attachments");
                                         let _ = std::fs::create_dir_all(&dir);
-                                        let safe = filename.replace(['/', '\\'], "_");
+                                        let safe_name = std::path::Path::new(&filename)
+                                            .file_name()
+                                            .map(|s| s.to_string_lossy().to_string())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| "attachment".into());
+                                        let safe = safe_name.replace(['/', '\\'], "_");
                                         let path = dir.join(if safe.is_empty() { "attachment".into() } else { safe });
                                         match std::fs::write(&path, &bytes) {
                                             Ok(_) => {

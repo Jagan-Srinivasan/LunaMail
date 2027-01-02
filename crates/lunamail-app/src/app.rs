@@ -19,7 +19,7 @@ use lunamail_core::{Account, Draft, Label, LabelKind, MessageFull, ThreadDetail,
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-const SIDEBAR_EXPANDED: f32 = 256.0;
+const SIDEBAR_EXPANDED: f32 = 224.0;
 const SIDEBAR_COLLAPSED: f32 = 72.0;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1489,10 +1489,22 @@ impl LunaApp {
                 "open" => {
                     self.show_window(ctx);
                     self.settings_open = false;
-                    self.active_account = Some(account_id.clone());
+                    if !account_id.is_empty() {
+                        self.active_account = Some(account_id.clone());
+                    }
                     self.folder = Selection::Inbox;
+                    self.search.clear();
+                    self.search_opts.clear();
+                    self.remote_query = None;
                     self.needs_refresh = true;
-                    self.select_thread(account_id, thread_id);
+                    self.select_thread(
+                        if account_id.is_empty() {
+                            self.active_account.clone().unwrap_or_default()
+                        } else {
+                            account_id
+                        },
+                        thread_id,
+                    );
                 }
                 "read" => self.send(Command::MarkRead { account_id, thread_id, unread: false }),
                 "unread" => self.send(Command::MarkRead { account_id, thread_id, unread: true }),
@@ -1524,6 +1536,14 @@ impl LunaApp {
                     self.remote_query = None;
                     self.needs_refresh = true;
                     self.select_thread(account_id, thread_id);
+                }
+                TrayAction::MarkRead { account_id, thread_id } => {
+                    self.send(Command::MarkRead {
+                        account_id,
+                        thread_id,
+                        unread: false,
+                    });
+                    self.needs_refresh = true;
                 }
                 TrayAction::CheckMail => {
                     self.send(Command::Sync { notify: true });

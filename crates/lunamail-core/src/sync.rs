@@ -253,35 +253,48 @@ pub async fn sync_account(
         progress("Checking for new mail…");
         let mut incremental_ok = false;
         if let Some(history_id) = &stored_history {
-            match client.history(history_id).await {
-                Ok(hist) => {
-                    let mut ids: HashSet<String> = HashSet::new();
-                    for entry in &hist.history {
-                        for m in entry.messages_added.iter().chain(entry.messages_deleted.iter()) {
-                            ids.insert(m.message.thread_id.clone());
+            let mut next_page: Option<String> = None;
+            let mut history_ok = true;
+            let mut ids: HashSet<String> = HashSet::new();
+            loop {
+                match client.history(history_id, next_page.as_deref()).await {
+                    Ok(hist) => {
+                        for entry in &hist.history {
+                            for m in entry.messages_added.iter().chain(entry.messages_deleted.iter()) {
+                                ids.insert(m.message.thread_id.clone());
+                            }
+                            for l in entry.labels_added.iter().chain(entry.labels_removed.iter()) {
+                                ids.insert(l.message.thread_id.clone());
+                            }
                         }
-                        for l in entry.labels_added.iter().chain(entry.labels_removed.iter()) {
-                            ids.insert(l.message.thread_id.clone());
+                        next_page = hist.next_page_token.clone();
+                        if next_page.is_none() {
+                            break;
                         }
                     }
-                    for id in ids {
-                        match refresh_thread(state, account, &id).await {
-                            Ok(_) => {
-                                touched.insert(id.clone());
-                                fetched_threads += 1;
-                            }
-                            Err(e) if e.contains("404") || e.contains("Not Found") => {
-                                let _ = state.db.remove_thread(&account.id, &id);
-                            }
-                            Err(_) => {}
-                        }
+                    Err(e) if e.is_auth() => {
+                        return Err(handle_auth_error(state, &account.id, &e).await);
                     }
-                    incremental_ok = true;
+                    Err(_) => {
+                        history_ok = false;
+                        break;
+                    }
                 }
-                Err(e) if e.is_auth() => return Err(handle_auth_error(state, &account.id, &e).await),
-                Err(_) => {
-                    // History can expire; fall back to refreshing inbox + star + user labels.
+            }
+            if history_ok {
+                for id in ids {
+                    match refresh_thread(state, account, &id).await {
+                        Ok(_) => {
+                            touched.insert(id.clone());
+                            fetched_threads += 1;
+                        }
+                        Err(e) if e.contains("404") || e.contains("Not Found") => {
+                            let _ = state.db.remove_thread(&account.id, &id);
+                        }
+                        Err(_) => {}
+                    }
                 }
+                incremental_ok = true;
             }
         }
         if !incremental_ok {
@@ -358,14 +371,19 @@ async fn after_thread_change(
 ) -> Result<ThreadDetail, String> {
     match refresh_thread(state, account, thread_id).await {
         Ok(d) => Ok(d),
-        Err(_) => {
-            // The thread may have been moved to trash or permanently deleted.
-            state
-                .db
-                .thread_detail(&account.id, thread_id)
-                .ok()
-                .flatten()
-                .ok_or_else(|| "Thread is no longer available".to_string())
+        Err(e) => {
+            // The Gmail refresh can fail even though the action succeeded (for
+            // example a transient network error). Fall back to the cached copy
+            // so the caller does not report a spurious failure.
+            if let Ok(Some(detail)) = state.db.thread_detail(&account.id, thread_id) {
+                return Ok(detail);
+            }
+            if e.contains("404") || e.contains("Not Found") {
+                let _ = state.db.remove_thread(&account.id, thread_id);
+                Err("Thread is no longer available".to_string())
+            } else {
+                Err(e)
+            }
         }
     }
 }

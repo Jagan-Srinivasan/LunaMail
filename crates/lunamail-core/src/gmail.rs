@@ -321,12 +321,16 @@ impl GmailClient {
             .await
     }
 
-    pub async fn history(&self, start_history_id: &str) -> Result<HistoryList, GmailError> {
-        self.get_json(&format!(
+    pub async fn history(&self, start_history_id: &str, page_token: Option<&str>) -> Result<HistoryList, GmailError> {
+        let mut url = format!(
             "{API}/history?startHistoryId={}&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved&maxResults=100",
             urlencoding(start_history_id)
-        ))
-        .await
+        );
+        if let Some(t) = page_token {
+            url.push_str("&pageToken=");
+            url.push_str(&urlencoding(t));
+        }
+        self.get_json(&url).await
     }
 
     async fn modify(
@@ -419,19 +423,14 @@ impl GmailClient {
     }
 
     pub async fn update_draft(&self, draft_id: &str, raw_b64: &str) -> Result<DraftJson, GmailError> {
-        self.request(
+        let resp = self.request(
             reqwest::Method::PUT,
             &format!("{API}/drafts/{}", urlencoding(draft_id)),
             Some(&serde_json::json!({ "message": { "raw": raw_b64 } })),
         )
         .await?;
-        Ok(DraftJson {
-            id: draft_id.to_string(),
-            message: serde_json::from_value(serde_json::json!({
-                "id": "", "threadId": ""
-            }))
-            .unwrap(),
-        })
+        let text = resp.text().await.map_err(|e| GmailError::Network(e.to_string()))?;
+        serde_json::from_str(&text).map_err(|e| GmailError::Invalid(format!("{e}: {}", truncate(&text, 300))))
     }
 
     /// Gmail's drafts.send endpoint takes the draft id in the body:

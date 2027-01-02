@@ -28,6 +28,10 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Larger page cache and memory-mapped I/O speed up reads on big caches.
+        let _ = conn.pragma_update(None, "cache_size", "-8192");
+        let _ = conn.pragma_update(None, "mmap_size", "268435456");
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -100,6 +104,7 @@ impl Db {
                 PRIMARY KEY (account_id, id)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(account_id, thread_id, date);
+            CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(account_id, date);
             CREATE TABLE IF NOT EXISTS sync_state (
                 account_id TEXT PRIMARY KEY,
                 history_id TEXT,

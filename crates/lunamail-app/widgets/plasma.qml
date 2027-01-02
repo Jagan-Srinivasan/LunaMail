@@ -26,7 +26,7 @@ PlasmoidItem {
             }
         }
     }
-    Timer { interval: root.syncing ? 900 : 12000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refresh() }
+    Timer { interval: root.syncing ? 900 : 3000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refresh() }
     Timer { id: refreshSoon; interval: 450; onTriggered: root.refresh() }
     fullRepresentation: Rectangle {
         color: "transparent"

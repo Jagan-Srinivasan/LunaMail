@@ -15,7 +15,7 @@ export default class LunaMail extends Extension {
         this._button.add_child(this._label);
         Main.panel.addToStatusArea(this.uuid, this._button);
         this._load();
-        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 12, () => { this._load(); return GLib.SOURCE_CONTINUE; });
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => { this._load(); return GLib.SOURCE_CONTINUE; });
     }
     _act(...args) {
         Gio.Subprocess.new([BIN, '--widget-action', ...args], Gio.SubprocessFlags.NONE);

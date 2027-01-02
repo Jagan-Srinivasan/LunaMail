@@ -311,7 +311,7 @@ fn fetch_if_remote(
         trimmed.to_string()
     };
     let lower = target.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) || remote.contains_key(url) {
+    if !lower.starts_with("https://") || remote.contains_key(url) {
         return;
     }
     remote.insert(url.to_string(), None);

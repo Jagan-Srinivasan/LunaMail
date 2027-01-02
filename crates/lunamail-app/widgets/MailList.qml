@@ -50,7 +50,7 @@ Item {
             }
         }
     }
-    Timer { interval: root.syncing ? 900 : 12000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.reload() }
+    Timer { interval: root.syncing ? 900 : 3000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.reload() }
     Timer { id: soon; interval: 450; onTriggered: root.reload() }
 
     component Action: StyledText {
@@ -214,7 +214,7 @@ Item {
                                 elide: Text.ElideRight
                             }
                         }
-                        TapHandler { onTapped: root.openId = mail.expanded ? "" : mail.modelData.id }
+                        TapHandler { onTapped: { if (!mail.expanded) root.act(["open", mail.modelData.account, mail.modelData.id]); root.openId = mail.expanded ? "" : mail.modelData.id } }
                     }
 
                     RowLayout {

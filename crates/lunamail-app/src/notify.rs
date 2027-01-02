@@ -30,10 +30,22 @@ pub fn notify_mail(
 ) {
     let account = account_id.to_string();
     let thread = thread_id.to_string();
+    let actions_for_click = actions.clone();
+    let account_for_click = account.clone();
+    let thread_for_click = thread.clone();
     let on_click = move || {
-        let _ = actions.send(TrayAction::OpenThread {
-            account_id: account.clone(),
-            thread_id: thread.clone(),
+        let _ = actions_for_click.send(TrayAction::OpenThread {
+            account_id: account_for_click.clone(),
+            thread_id: thread_for_click.clone(),
+        });
+    };
+    let actions_for_read = actions;
+    let account_for_read = account_id.to_string();
+    let thread_for_read = thread_id.to_string();
+    let on_mark_read = move || {
+        let _ = actions_for_read.send(TrayAction::MarkRead {
+            account_id: account_for_read.clone(),
+            thread_id: thread_for_read.clone(),
         });
     };
 
@@ -52,6 +64,7 @@ pub fn notify_mail(
             .body(&body)
             .icon("lunamail")
             .action("default", "Open")
+            .action("mark_read", "Mark as read")
             .timeout(notify_rust::Timeout::Milliseconds(8000));
         match notification.show() {
             Ok(handle) => {
@@ -60,6 +73,8 @@ pub fn notify_mail(
                     handle.wait_for_action(|action| {
                         if action == "default" {
                             on_click();
+                        } else if action == "mark_read" {
+                            on_mark_read();
                         }
                     });
                 });
@@ -77,10 +92,16 @@ pub fn notify_mail(
         let toast = Toast::new(Toast::POWERSHELL_APP_ID)
             .title("LunaMail")
             .text1(&title)
-            .text2(snippet);
+            .text2(snippet)
+            .add_button("Mark as read", "mark_read")
+            .add_button("Hide", "hide");
         let _ = toast
-            .on_activated(move |_| {
-                on_click();
+            .on_activated(move |action| {
+                match action.as_deref() {
+                    Some("mark_read") => on_mark_read(),
+                    Some("hide") => {}
+                    _ => on_click(),
+                }
                 Ok(())
             })
             .show();

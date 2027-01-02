@@ -157,7 +157,7 @@ pub async fn wait_for_callback(expected_state: &str, timeout: Duration) -> Resul
             Ok(Ok(pair)) => pair,
         };
 
-        let mut buf = vec![0u8; 8192];
+        let mut buf = vec![0u8; 65536];
         let n = match socket.read(&mut buf).await {
             Ok(n) if n > 0 => n,
             _ => continue,
