@@ -2249,11 +2249,12 @@ impl LunaApp {
                         .map(|l| l.total)
                         .unwrap_or(0)
                 };
-                let items: [(Selection, &str, Icon, u32); 4] = [
+                let items: [(Selection, &str, Icon, u32); 5] = [
                     (Selection::Inbox, "Inbox", Icon::Inbox, count_for("INBOX")),
                     (Selection::Starred, "Starred", Icon::Star, 0),
                     (Selection::Sent, "Sent", Icon::Send, 0),
                     (Selection::Drafts, "Drafts", Icon::Draft, count_for("DRAFT")),
+                    (Selection::AllMail, "All Mail", Icon::Mail, 0),
                 ];
                 for (sel, name, icon, count) in items {
                     let selected = self.folder == sel;
@@ -2317,7 +2318,6 @@ impl LunaApp {
                     let mut more_items: Vec<(Selection, &str, Icon, u32)> = vec![
                         (Selection::Important, "Important", Icon::Star, 0),
                         (Selection::Scheduled, "Scheduled", Icon::MailOpen, 0),
-                        (Selection::AllMail, "All Mail", Icon::Mail, 0),
                         (Selection::Spam, "Spam", Icon::Spam, count_for("SPAM")),
                         (Selection::Trash, "Bin", Icon::Trash, 0),
                         (Selection::Inbox, "Manage subscriptions", Icon::Label, 0),
