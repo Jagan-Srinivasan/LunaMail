@@ -207,6 +207,7 @@ Item {
                             }
                             StyledText {
                                 Layout.fillWidth: true
+                                Layout.leftMargin: 12
                                 text: mail.modelData.from_email || ""
                                 color: Theme.surfaceVariantText
                                 font.pixelSize: 10
@@ -218,7 +219,7 @@ Item {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 44
+                        Layout.leftMargin: 56
                         spacing: 5
                         StyledText {
                             Layout.fillWidth: true
@@ -233,7 +234,7 @@ Item {
 
                     StyledText {
                         Layout.fillWidth: true
-                        Layout.leftMargin: 44
+                        Layout.leftMargin: 56
                         text: mail.modelData.body || ""
                         color: Theme.surfaceVariantText
                         font.pixelSize: 11
@@ -244,7 +245,7 @@ Item {
 
                     Row {
                         visible: mail.expanded
-                        Layout.leftMargin: 44
+                        Layout.leftMargin: 56
                         spacing: 12
                         Action { text: "Open"; args: ["open", mail.modelData.account, mail.modelData.id] }
                         Action { text: mail.modelData.unread ? "Mark read" : "Mark unread"; args: [mail.modelData.unread ? "read" : "unread", mail.modelData.account, mail.modelData.id] }
